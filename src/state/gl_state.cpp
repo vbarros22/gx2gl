@@ -1458,7 +1458,16 @@ void gl_flush_state(void) {
 
   if (!g_gl_context) return;
 
+  /* Binding the program's textures can resolve a render target the draw is
+   * about to sample (GX2CopySurface, depth conversion or expansion). Those
+   * surface operations reload the context state, which leaves the GPU with
+   * whatever registers the operation set (render target included) and marks
+   * everything dirty again. Without a second pass the draw then went to the
+   * wrong surface: e.g. a full-screen post-process pass reading a texture
+   * that the previous pass had just rendered was lost entirely. */
+  for (int pass = 0; pass < 2; ++pass) {
   dirty = g_gl_context->dirty_flags;
+  g_gl_context->dirty_flags = 0;
   gl_bind_framebuffers();
   emit_alpha_state();
 
@@ -1494,6 +1503,8 @@ void gl_flush_state(void) {
   gl_bind_shaders();
   gl_bind_program_fetch_shader();
   gl_bind_textures();
+  if (g_gl_context->dirty_flags == 0) break;
+  }
   gl_bind_vao();
   g_gl_context->dirty_flags = 0;
 }
