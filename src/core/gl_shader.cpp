@@ -277,6 +277,12 @@ typedef struct {
   GLenum *gs_sampler_targets;    /* per gs->samplerVars */
   uint32_t *gs_only_entries;     /* geometry-only uniforms: index | 0x80000000 for samplers */
   uint32_t gs_only_count;
+  /* Public uniform location - 1 -> internal location, pixel twin and array
+   * element, built on first use: working it out walks every active uniform
+   * and compares names, far too slow to repeat for each glUniform* call. */
+  struct ResolvedUniformLocation *resolved_locations;
+  uint32_t resolved_location_count;
+  bool resolved_locations_valid;
 } GLProgram;
 
 static GLShader g_shaders[MAX_SHADERS];
@@ -539,6 +545,21 @@ static uint32_t shader_var_type_storage_word_count(GX2ShaderVarType type) {
 
 static uint32_t shader_var_element_count(uint32_t count) {
   return count > 0 ? count : 1u;
+}
+
+struct ResolvedUniformLocation {
+  GLint location;
+  GLint twin;
+  bool valid; /* false: not a uniform, the public location passes through */
+  uint32_t element;
+};
+
+static void invalidate_resolved_uniform_locations(GLProgram *prog) {
+  if (!prog) return;
+  free(prog->resolved_locations);
+  prog->resolved_locations = NULL;
+  prog->resolved_location_count = 0;
+  prog->resolved_locations_valid = false;
 }
 
 typedef struct {
@@ -837,35 +858,68 @@ static GLint uniform_element_count(const ActiveUniformInfo *info) {
   return info->size > 1 ? info->size : 1;
 }
 
-static GLint resolve_uniform_location(GLProgram *prog, GLint location, GLint *twin = NULL,
-                                      uint32_t *element = NULL) {
-  uint32_t count;
-  GLint base = 1;
+static bool build_resolved_uniform_locations(GLProgram *prog) {
+  uint32_t count = get_active_uniform_count(prog);
+  uint32_t used = 0, capacity = count + 8u;
+  ResolvedUniformLocation *table =
+      (ResolvedUniformLocation *)malloc(capacity * sizeof(*table));
   ActiveUniformInfo info;
 
+  if (!table) return false;
+  /* get_active_uniform_info() walks the stages up to the index each time;
+   * this runs once per link, not per glUniform* call. */
+  for (uint32_t i = 0; i < count; ++i) {
+    ResolvedUniformLocation entry = {0, -1, 0, false};
+    GLint n = 1;
+
+    if (get_active_uniform_info(prog, i, &info)) {
+      n = uniform_element_count(&info);
+      entry.location = info.location;
+      entry.valid = true;
+      if (info.name && !location_is_pixel(info.location) &&
+          !location_is_geometry_only(info.location))
+        entry.twin = find_pixel_twin_location(prog, info.name, info.is_sampler);
+    }
+    for (GLint e = 0; e < n; ++e) {
+      if (used == capacity) {
+        uint32_t grown_capacity = capacity * 2u;
+        ResolvedUniformLocation *grown = (ResolvedUniformLocation *)realloc(
+            table, grown_capacity * sizeof(*table));
+        if (!grown) {
+          free(table);
+          return false;
+        }
+        table = grown;
+        capacity = grown_capacity;
+      }
+      entry.element = entry.valid ? (uint32_t)e : 0u;
+      table[used++] = entry;
+    }
+  }
+  free(prog->resolved_locations);
+  prog->resolved_locations = table;
+  prog->resolved_location_count = used;
+  prog->resolved_locations_valid = true;
+  return true;
+}
+
+static GLint resolve_uniform_location(GLProgram *prog, GLint location, GLint *twin = NULL,
+                                      uint32_t *element = NULL) {
   if (twin) *twin = -1;
   if (element) *element = 0;
   if (!prog || location <= 0) {
     return location;
   }
 
-  count = get_active_uniform_count(prog);
-  for (uint32_t i = 0; i < count; ++i) {
-    if (!get_active_uniform_info(prog, i, &info)) {
-      base += 1;
-      continue;
-    }
-    GLint n = uniform_element_count(&info);
-    if (location >= base && location < base + n) {
-      if (element) *element = (uint32_t)(location - base);
-      if (twin && info.name && !location_is_pixel(info.location) &&
-          !location_is_geometry_only(info.location))
-        *twin = find_pixel_twin_location(prog, info.name, info.is_sampler);
-      return info.location;
-    }
-    base += n;
-  }
-  return location;
+  if (!prog->resolved_locations_valid && !build_resolved_uniform_locations(prog))
+    return location;
+  if ((uint32_t)(location - 1) >= prog->resolved_location_count) return location;
+
+  const ResolvedUniformLocation *entry = &prog->resolved_locations[location - 1];
+  if (!entry->valid) return location;
+  if (element) *element = entry->element;
+  if (twin) *twin = entry->twin;
+  return entry->location;
 }
 
 /* Byte distance between array elements of the uniform at an internal
@@ -1327,6 +1381,7 @@ static void clear_program_runtime_state(GLProgram *prog) {
   free_program_block_shadows(prog);
   free_program_direct_uniform_shadows(prog);
   free_program_uniform_value_shadows(prog);
+  invalidate_resolved_uniform_locations(prog);
   free_program_uniform_blocks(prog);
   free(prog->SourceUniformMembers);
   prog->SourceUniformMembers = NULL;
@@ -2082,6 +2137,7 @@ static bool initialize_program_from_group(GLProgram *prog, const WHBGfxShaderGro
     return false;
   }
   initialize_program_prelinked_stream_out(prog);
+  invalidate_resolved_uniform_locations(prog);
   prog->linked = true;
   prog->validated = false;
   return true;
@@ -3057,6 +3113,7 @@ static void free_program_geometry_state(GLProgram *prog) {
   prog->gs_sampler_targets = NULL;
   prog->gs_only_entries = NULL;
   prog->gs_only_count = 0;
+  invalidate_resolved_uniform_locations(prog);
 }
 
 
@@ -3079,6 +3136,7 @@ static GLint add_geometry_only_entry(GLProgram *prog, uint32_t entry) {
   if (!grown) return -1;
   prog->gs_only_entries = grown;
   grown[prog->gs_only_count] = entry;
+  invalidate_resolved_uniform_locations(prog);
   return (GLint)(GL_LOCATION_GEOMETRY_ONLY | prog->gs_only_count++);
 }
 
