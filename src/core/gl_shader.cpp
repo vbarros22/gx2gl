@@ -2188,23 +2188,6 @@ static void bind_stage_samplers(const GLint *sampler_units,
     gl_framebuffer_sync_texture_for_sampling(tex_id);
 
     tex = gl_get_gx2_texture(tex_id);
-    if (pixel_stage && location == 0) {
-      static int Samples = 0;
-      if (Samples++ < 24) {
-        FILE *Trace = fopen("/vol/external01/gx2gl/texture_format_probe.txt", "a");
-        if (Trace) {
-          fprintf(Trace, "id=%u target=%x texture=%p gx2fmt=%x dim=%u size=%ux%u depth=%u image=%p sampler=%d\n",
-                  tex_id, (unsigned)sampler_targets[shader_slot], (void *)tex,
-                  tex ? (unsigned)tex->surface.format : 0u,
-                  tex ? (unsigned)tex->surface.dim : 0u,
-                  tex ? tex->surface.width : 0u,
-                  tex ? tex->surface.height : 0u,
-                  tex ? tex->surface.depth : 0u,
-                  tex ? tex->surface.image : NULL, shader_slot);
-          fclose(Trace);
-        }
-      }
-    }
     if (!tex) continue;
     BoundTexture = tex;
     if (gl_get_texture_swizzle(tex_id, Swizzle)) {
