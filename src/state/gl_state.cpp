@@ -1453,8 +1453,11 @@ static void emit_rasterizer_discard_state(void) {
       GX2_ENABLE);
 }
 
+extern "C" uint32_t g_gl_surface_op_count;
+
 void gl_flush_state(void) {
   uint32_t dirty;
+  uint32_t surface_ops;
 
   if (!g_gl_context) return;
 
@@ -1466,6 +1469,7 @@ void gl_flush_state(void) {
    * wrong surface: e.g. a full-screen post-process pass reading a texture
    * that the previous pass had just rendered was lost entirely. */
   for (int pass = 0; pass < 2; ++pass) {
+  surface_ops = g_gl_surface_op_count;
   dirty = g_gl_context->dirty_flags;
   g_gl_context->dirty_flags = 0;
   gl_bind_framebuffers();
@@ -1503,7 +1507,11 @@ void gl_flush_state(void) {
   gl_bind_shaders();
   gl_bind_program_fetch_shader();
   gl_bind_textures();
-  if (g_gl_context->dirty_flags == 0) break;
+  /* Only a surface operation calls for a second pass: flags the emission
+   * itself sets (texture bindings, uniform bindings) were always dropped
+   * here, and redoing the whole emission for them could double the CPU
+   * cost of every draw. */
+  if (g_gl_surface_op_count == surface_ops) break;
   }
   gl_bind_vao();
   g_gl_context->dirty_flags = 0;

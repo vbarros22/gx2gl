@@ -351,8 +351,14 @@ static void invalidate_surface_after_color_write(const GX2Surface *surface) {
     invalidate_surface_after_write(surface, false);
 }
 
+/* Counts surface operations, so gl_flush_state() can tell whether binding
+ * textures ran one (and redo the state it reloaded). */
+extern "C" { uint32_t g_gl_surface_op_count = 0; }
+
 static void restore_context_after_surface_op(void) {
     GX2ContextState *state = WHBGfxGetTVContextState();
+
+    ++g_gl_surface_op_count;
 
     if (!state) state = WHBGfxGetDRCContextState();
     if (state) GX2SetContextState(state);
