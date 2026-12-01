@@ -5504,9 +5504,21 @@ void _gl_TexStorage2D(GLenum target, GLsizei levels, GLenum internalformat,
   }
 }
 
+/* GL 3.3 still accepts the unsized sRGB formats (GL_SRGB, GL_SRGB_ALPHA);
+ * the rest of the texture code knows only their sized forms. */
+#ifndef GL_SRGB_ALPHA
+#define GL_SRGB_ALPHA 0x8C42
+#endif
+static GLint sized_srgb_internal_format(GLint internalformat) {
+  if (internalformat == GL_SRGB) return GL_SRGB8;
+  if (internalformat == GL_SRGB_ALPHA) return GL_SRGB8_ALPHA8;
+  return internalformat;
+}
+
 void _gl_TexImage2D(GLenum target, GLint level, GLint internalformat,
                     GLsizei width, GLsizei height, GLint border, GLenum format,
                     GLenum type, const GLvoid *pixels) {
+  internalformat = (GLint)sized_srgb_internal_format((GLint)internalformat);
   GLTexture *tex;
   TextureFormatInfo info;
   GLsizei expected_width;
@@ -5683,6 +5695,7 @@ void _gl_TexImage2D(GLenum target, GLint level, GLint internalformat,
 void _gl_TexImage3D(GLenum target, GLint level, GLint internalformat,
                     GLsizei width, GLsizei height, GLsizei depth, GLint border,
                     GLenum format, GLenum type, const GLvoid *pixels) {
+  internalformat = (GLint)sized_srgb_internal_format((GLint)internalformat);
   GLTexture *tex;
   TextureFormatInfo info;
   GLsizei expected_width;
@@ -5926,6 +5939,7 @@ void _gl_TexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
 void _gl_CopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
                         GLint x, GLint y, GLsizei width, GLsizei height,
                         GLint border) {
+  internalformat = (GLenum)sized_srgb_internal_format((GLint)internalformat);
   GLTexture *tex;
   TextureFormatInfo info;
   GLsizei expected_width;
@@ -7026,6 +7040,7 @@ void _gl_GetSamplerParameterfv(GLuint sampler, GLenum pname, GLfloat *params) {
 void _gl_TexImage1D(GLenum target, GLint level, GLint internalformat,
                    GLsizei width, GLint border, GLenum format,
                    GLenum type, const GLvoid *pixels) {
+  internalformat = (GLint)sized_srgb_internal_format((GLint)internalformat);
   GLTexture *tex;
   TextureFormatInfo info;
   GLsizei expected_width;
@@ -7161,6 +7176,7 @@ void _gl_TexSubImage1D(GLenum target, GLint level, GLint xoffset,
 
 void _gl_CopyTexImage1D(GLenum target, GLint level, GLenum internalformat,
                         GLint x, GLint y, GLsizei width, GLint border) {
+  internalformat = (GLenum)sized_srgb_internal_format((GLint)internalformat);
   GLTexture *tex;
   TextureFormatInfo info;
   uint8_t *upload_pixels;

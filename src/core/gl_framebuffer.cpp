@@ -1394,16 +1394,59 @@ static GX2ColorBuffer *get_default_color_buffer(void) {
     return preferred && preferred->surface.image ? preferred : NULL;
 }
 
+/* WHB's depth buffers are FLOAT_R32: depth without stencil, so the stencil
+ * test never did anything on the default framebuffer. GL's default
+ * framebuffer has 24-bit depth and 8-bit stencil; keep one of those per
+ * screen, sized like WHB's. */
+static GX2DepthBuffer g_default_depth_stencil[2];
+
+static GX2DepthBuffer *default_depth_stencil_like(GX2DepthBuffer *whb, int screen) {
+    GX2DepthBuffer *db = &g_default_depth_stencil[screen];
+
+    if (!whb || !whb->surface.image) return whb;
+    if (whb->surface.format == GX2_SURFACE_FORMAT_UNORM_R24_X8) return whb;
+    if (db->surface.image && db->surface.width == whb->surface.width &&
+        db->surface.height == whb->surface.height &&
+        db->surface.aa == whb->surface.aa)
+        return db;
+
+    if (db->surface.image) free_surface_storage(&db->surface);
+    GX2Surface surface;
+    memset(&surface, 0, sizeof(surface));
+    surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+    surface.width = whb->surface.width;
+    surface.height = whb->surface.height;
+    surface.depth = 1;
+    surface.mipLevels = 1;
+    surface.format = GX2_SURFACE_FORMAT_UNORM_R24_X8;
+    surface.aa = whb->surface.aa;
+    surface.use = GX2_SURFACE_USE_DEPTH_BUFFER;
+    surface.tileMode = GX2_TILE_MODE_DEFAULT;
+    GX2CalcSurfaceSizeAndAlignment(&surface);
+    if (!GX2RCreateSurface(&surface, build_framebuffer_surface_flags(
+                                         GL_DEPTH24_STENCIL8, true, false))) {
+        memset(db, 0, sizeof(*db));
+        return whb;  /* no stencil, as before */
+    }
+    init_depth_buffer_from_surface(db, &surface);
+    db->depthClear = whb->depthClear;
+    db->stencilClear = 0;
+    GX2InitDepthBufferRegs(db);
+    return db;
+}
+
 static GX2DepthBuffer *get_default_depth_buffer(void) {
-    GX2DepthBuffer *preferred = g_default_framebuffer_uses_drc ? WHBGfxGetDRCDepthBuffer()
-                                                               : WHBGfxGetTVDepthBuffer();
+    bool drc = g_default_framebuffer_uses_drc;
+    GX2DepthBuffer *preferred = drc ? WHBGfxGetDRCDepthBuffer() : WHBGfxGetTVDepthBuffer();
     if (preferred && preferred->surface.image && preferred->surface.width > 0 &&
         preferred->surface.height > 0) {
-        return preferred;
+        return default_depth_stencil_like(preferred, drc ? 1 : 0);
     }
-    preferred = g_default_framebuffer_uses_drc ? WHBGfxGetTVDepthBuffer()
-                                               : WHBGfxGetDRCDepthBuffer();
-    return preferred && preferred->surface.image ? preferred : NULL;
+    drc = !drc;
+    preferred = drc ? WHBGfxGetDRCDepthBuffer() : WHBGfxGetTVDepthBuffer();
+    return preferred && preferred->surface.image
+               ? default_depth_stencil_like(preferred, drc ? 1 : 0)
+               : NULL;
 }
 
 void gl_framebuffer_init(void) {
@@ -3016,9 +3059,25 @@ static GX2Surface *get_draw_color_storage(uint32_t draw_buffer,
     attachment = &g_framebuffers[framebuffer].color_attachments[attachment_index];
     if (attachment->kind == GL_ATTACHMENT_KIND_TEXTURE) {
         GX2Texture *texture = gl_get_gx2_texture(attachment->object);
+        GLTextureColorTarget *target =
+            &g_framebuffers[framebuffer].texture_targets[attachment_index];
         if (!texture) return NULL;
-        *mip = (uint32_t)attachment->level;
         *slice = attachment_view_slice(attachment);
+        /* Draws to a texture attachment go to its tiled render target, which
+         * is copied into the texture when the texture is sampled (and marked
+         * for that after this write). Writing the texture itself would be
+         * overwritten by that copy: a multisample resolve into a texture
+         * framebuffer came out black. */
+        if (target->allocated && target->surface.image &&
+            target->surface.format == texture->surface.format &&
+            target->surface.width ==
+                texture_level_extent(texture->surface.width, attachment->level) &&
+            target->surface.height ==
+                texture_level_extent(texture->surface.height, attachment->level)) {
+            *mip = 0;
+            return &target->surface;
+        }
+        *mip = (uint32_t)attachment->level;
         return &texture->surface;
     }
     if (attachment->kind == GL_ATTACHMENT_KIND_RENDERBUFFER) {
