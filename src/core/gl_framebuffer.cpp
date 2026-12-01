@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include "gl_framebuffer.h"
 #include "gl_buffer.h"
 #include "gl_texture.h"
@@ -3747,6 +3748,31 @@ void _gl_BlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
         copy_depth = false;
     }
 
+    {
+        /* TEMPORARY: LearnOpenGL 11.2 resolves a multisample framebuffer
+         * and still shows black; describe the first blits. */
+        static int logged = 0;
+        if (logged < 3 && (mask & GL_COLOR_BUFFER_BIT)) {
+            ++logged;
+            GX2ColorBuffer *rb = get_read_color_buffer();
+            uint32_t mip = 0, slice = 0;
+            GX2Surface *dst = get_draw_color_storage(0, &mip, &slice);
+            printf("gx2gl blit %d: read fbo %u draw fbo %u src fmt 0x%x aa %d %ux%u "
+                   "(format %d) cb aa %d cb image %p src image %p; dst active %d "
+                   "fmt 0x%x aa %d %ux%u storage %p (%ux%u fmt 0x%x tile %d)\n",
+                   logged, g_gl_context->bound_read_framebuffer,
+                   g_gl_context->bound_framebuffer, (unsigned)source_color.format,
+                   (int)source_color.aa, source_color.width, source_color.height,
+                   (int)source_color_format, rb ? (int)rb->surface.aa : -1,
+                   rb ? rb->surface.image : NULL, source_color.image,
+                   (int)destination_color_active[0],
+                   (unsigned)destination_colors[0].format,
+                   (int)destination_colors[0].aa, destination_colors[0].width,
+                   destination_colors[0].height, dst ? dst->image : NULL,
+                   dst ? dst->width : 0, dst ? dst->height : 0,
+                   dst ? (unsigned)dst->format : 0, dst ? (int)dst->tileMode : -1);
+        }
+    }
     g_blit_flip_source = g_gl_context->bound_read_framebuffer == 0;
     g_blit_flip_destination = g_gl_context->bound_framebuffer == 0;
 

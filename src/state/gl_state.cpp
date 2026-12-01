@@ -567,6 +567,22 @@ static bool cpu_clear_draw_color_buffer(GLuint index, const GLfloat *clear_color
   clear[2] = clamp_clear_unorm8(clear_color[2]);
   clear[3] = clamp_clear_unorm8(clear_color[3]);
 
+  /* The usual case, RGBA8 with every channel written: fill whole words.
+   * Byte by byte, a 1920x1080 clear took about 100 ms of CPU. */
+  if (surface->format == GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8 &&
+      g_gl_context->color_mask[0] && g_gl_context->color_mask[1] &&
+      g_gl_context->color_mask[2] && g_gl_context->color_mask[3]) {
+    uint32_t word;
+    memcpy(&word, clear, sizeof(word));
+    for (GLint y = rect.y; y < rect.y + rect.height; ++y) {
+      uint32_t *dst = (uint32_t *)((uint8_t *)surface->image +
+                                   ((size_t)y * (size_t)surface->pitch +
+                                    (size_t)rect.x) * 4u);
+      for (GLint x = 0; x < rect.width; ++x) dst[x] = word;
+    }
+    rect.height = 0; /* done: skip the per-pixel loop below */
+  }
+
   for (GLint y = rect.y; y < rect.y + rect.height; ++y) {
     for (GLint x = rect.x; x < rect.x + rect.width; ++x) {
       switch (surface->format) {

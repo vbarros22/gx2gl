@@ -551,6 +551,7 @@ struct ResolvedUniformLocation {
   GLint location;
   GLint twin;
   bool valid; /* false: not a uniform, the public location passes through */
+  bool is_bool;
   uint32_t element;
 };
 
@@ -869,13 +870,15 @@ static bool build_resolved_uniform_locations(GLProgram *prog) {
   /* get_active_uniform_info() walks the stages up to the index each time;
    * this runs once per link, not per glUniform* call. */
   for (uint32_t i = 0; i < count; ++i) {
-    ResolvedUniformLocation entry = {0, -1, 0, false};
+    ResolvedUniformLocation entry = {0, -1, 0, false, false};
     GLint n = 1;
 
     if (get_active_uniform_info(prog, i, &info)) {
       n = uniform_element_count(&info);
       entry.location = info.location;
       entry.valid = true;
+      entry.is_bool = info.type == GL_BOOL || info.type == GL_BOOL_VEC2 ||
+                      info.type == GL_BOOL_VEC3 || info.type == GL_BOOL_VEC4;
       if (info.name && !location_is_pixel(info.location) &&
           !location_is_geometry_only(info.location))
         entry.twin = find_pixel_twin_location(prog, info.name, info.is_sampler);
@@ -901,6 +904,18 @@ static bool build_resolved_uniform_locations(GLProgram *prog) {
   prog->resolved_location_count = used;
   prog->resolved_locations_valid = true;
   return true;
+}
+
+/* CafeGLSL compiles GLSL 3.30 with native integers, where a true bool is
+ * ~0 (Mesa's UniformBooleanTrue): `!b` is a bitwise not, so a bool set to 1
+ * read as true both ways. GL takes any nonzero value as true. */
+static bool uniform_location_is_bool(GLProgram *prog, GLint location) {
+  if (!prog || location <= 0) return false;
+  if (!prog->resolved_locations_valid && !build_resolved_uniform_locations(prog))
+    return false;
+  if ((uint32_t)(location - 1) >= prog->resolved_location_count) return false;
+  const ResolvedUniformLocation *entry = &prog->resolved_locations[location - 1];
+  return entry->valid && entry->is_bool;
 }
 
 static GLint resolve_uniform_location(GLProgram *prog, GLint location, GLint *twin = NULL,
@@ -2307,6 +2322,13 @@ static bool update_uniform_words(GLint location, const uint32_t *data,
   GLProgram *prog = &g_programs[prog_id];
   GLint twin;
   uint32_t element;
+  uint32_t bool_words[64];
+  if (uniform_location_is_bool(prog, location) &&
+      count_words <= (GLsizei)(sizeof(bool_words) / sizeof(bool_words[0]))) {
+    for (GLsizei i = 0; i < count_words; ++i)
+      bool_words[i] = (data[i] & 0x7fffffffu) ? 0xffffffffu : 0u;
+    data = bool_words;
+  }
   location = resolve_uniform_location(prog, location, &twin, &element);
   if (location_is_sampler(location)) return false;
   if (element) {
