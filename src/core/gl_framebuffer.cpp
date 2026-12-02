@@ -1047,8 +1047,11 @@ static void apply_framebuffer_output_state(GLFramebuffer *fb, bool is_default) {
 
     GX2SetTargetChannelMasks(masks[0], masks[1], masks[2], masks[3],
                              masks[4], masks[5], masks[6], masks[7]);
-    GX2SetColorControl(logic_op, blend_enable,
-                       active_target_count > 1 ? GX2_ENABLE : GX2_DISABLE,
+    /* No multi-write: it copies output 0 to every target, so a shader with
+     * "layout(location = 1) out" (LearnOpenGL's bloom bright pass) wrote its
+     * scene color to both. Outputs a shader doesn't write are undefined. */
+    (void)active_target_count;
+    GX2SetColorControl(logic_op, blend_enable, GX2_DISABLE,
                        active_target_mask != 0 ? GX2_ENABLE : GX2_DISABLE);
 }
 
