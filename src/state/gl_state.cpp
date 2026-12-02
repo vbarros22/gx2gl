@@ -545,6 +545,10 @@ static bool cpu_clear_draw_color_buffer(GLuint index, const GLfloat *clear_color
   if (!gl_is_draw_color_buffer_enabled(index)) {
     return true;
   }
+  /* The GPU draws into linear textures already, so it clears them too: on
+   * the CPU a 1920x1080 clear took 50-100 ms (LearnOpenGL 5.1.framebuffers
+   * ran at 9-16 fps), and it raced the GPU still drawing the last frame. */
+  return false;
 
   cb = gl_get_draw_color_buffer(index);
   if (!cb || !cb->surface.image) {
