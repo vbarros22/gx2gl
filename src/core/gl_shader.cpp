@@ -3431,6 +3431,8 @@ static bool check_geometry_shader_source(const char *prepared_source, char *log,
   return true;
 }
 
+static void apply_uniform_initializers(GLuint program, const char *source);
+
 static void link_program_with_geometry_shader(GLProgram *prog) {
   GLShader *shaders[3] = {&g_shaders[prog->attached_vertex_shader],
                           &g_shaders[prog->attached_geometry_shader],
@@ -3497,6 +3499,23 @@ static void link_program_with_geometry_shader(GLProgram *prog) {
     return;
   }
   replace_owned_string(&prog->info_log, "");
+  /* Not implemented: layered rendering (see docs/gl_layer.md). The program
+   * links and draws, but every primitive lands in layer 0. Say so in the
+   * info log, and once on stdout, instead of drawing wrong silently. */
+  if (strstr(shaders[1]->source, "gl_Layer") || strstr(shaders[1]->source, "gl_ViewportIndex")) {
+    static bool warned = false;
+    replace_owned_string(&prog->info_log,
+                         "Warning: gx2gl ignores gl_Layer and gl_ViewportIndex; every primitive "
+                         "is drawn to layer 0 (see docs/gl_layer.md).");
+    if (!warned) {
+      printf("gx2gl: a geometry shader writes gl_Layer, which isn't implemented; "
+             "everything goes to layer 0 (docs/gl_layer.md)\n");
+      warned = true;
+    }
+  }
+  apply_uniform_initializers(GLuint(prog - g_programs), shaders[0]->source);
+  apply_uniform_initializers(GLuint(prog - g_programs), shaders[1]->source);
+  apply_uniform_initializers(GLuint(prog - g_programs), shaders[2]->source);
 }
 
 GLboolean gl_bound_program_has_geometry_shader(void) {
