@@ -554,6 +554,7 @@ struct ResolvedUniformLocation {
   GLint twin;
   bool valid; /* false: not a uniform, the public location passes through */
   bool is_bool;
+  uint8_t components; /* words per element of a scalar or vector type, else 0 */
   uint32_t element;
 };
 
@@ -872,7 +873,7 @@ static bool build_resolved_uniform_locations(GLProgram *prog) {
   /* get_active_uniform_info() walks the stages up to the index each time;
    * this runs once per link, not per glUniform* call. */
   for (uint32_t i = 0; i < count; ++i) {
-    ResolvedUniformLocation entry = {0, -1, 0, false, false};
+    ResolvedUniformLocation entry = {0, -1, 0, false, false, 0};
     GLint n = 1;
 
     if (get_active_uniform_info(prog, i, &info)) {
@@ -881,6 +882,18 @@ static bool build_resolved_uniform_locations(GLProgram *prog) {
       entry.valid = true;
       entry.is_bool = info.type == GL_BOOL || info.type == GL_BOOL_VEC2 ||
                       info.type == GL_BOOL_VEC3 || info.type == GL_BOOL_VEC4;
+      switch (info.type) {
+        case GL_FLOAT: case GL_INT: case GL_UNSIGNED_INT: case GL_BOOL:
+          entry.components = 1; break;
+        case GL_FLOAT_VEC2: case GL_INT_VEC2: case GL_UNSIGNED_INT_VEC2: case GL_BOOL_VEC2:
+          entry.components = 2; break;
+        case GL_FLOAT_VEC3: case GL_INT_VEC3: case GL_UNSIGNED_INT_VEC3: case GL_BOOL_VEC3:
+          entry.components = 3; break;
+        case GL_FLOAT_VEC4: case GL_INT_VEC4: case GL_UNSIGNED_INT_VEC4: case GL_BOOL_VEC4:
+          entry.components = 4; break;
+        default: entry.components = 0; break;
+      }
+      if (n <= 1) entry.components = 0; /* not an array: nothing to split */
       if (info.name && !location_is_pixel(info.location) &&
           !location_is_geometry_only(info.location))
         entry.twin = find_pixel_twin_location(prog, info.name, info.is_sampler);
@@ -918,6 +931,17 @@ static bool uniform_location_is_bool(GLProgram *prog, GLint location) {
   if ((uint32_t)(location - 1) >= prog->resolved_location_count) return false;
   const ResolvedUniformLocation *entry = &prog->resolved_locations[location - 1];
   return entry->valid && entry->is_bool;
+}
+
+/* Words per element when the location is an element of a scalar or vector
+ * array, else 0. */
+static uint32_t uniform_location_array_components(GLProgram *prog, GLint location) {
+  if (!prog || location <= 0) return 0;
+  if (!prog->resolved_locations_valid && !build_resolved_uniform_locations(prog))
+    return 0;
+  if ((uint32_t)(location - 1) >= prog->resolved_location_count) return 0;
+  const ResolvedUniformLocation *entry = &prog->resolved_locations[location - 1];
+  return entry->valid ? entry->components : 0;
 }
 
 static GLint resolve_uniform_location(GLProgram *prog, GLint location, GLint *twin = NULL,
@@ -2325,6 +2349,24 @@ static bool update_uniform_words(GLint location, const uint32_t *data,
   GLint twin;
   uint32_t element;
   uint32_t bool_words[64];
+  /* glUniform1fv(location, 5, values) on "uniform float weight[5]": every
+   * element takes a whole register (16 bytes), so the values can't be
+   * copied as one run of words; write them element by element. Packed,
+   * weight[1] read weight[4] and the rest read 0 (LearnOpenGL bloom). */
+  {
+    uint32_t components = uniform_location_array_components(prog, location);
+    if (components && (uint32_t)count_words > components) {
+      bool ok = true;
+      GLint element_location = location;
+      for (GLsizei word = 0; word < count_words; word += (GLsizei)components) {
+        GLsizei n = count_words - word < (GLsizei)components ? count_words - word
+                                                            : (GLsizei)components;
+        if (!update_uniform_words(element_location++, data + word, n, extra_offset_bytes))
+          ok = false;
+      }
+      return ok;
+    }
+  }
   if (uniform_location_is_bool(prog, location) &&
       count_words <= (GLsizei)(sizeof(bool_words) / sizeof(bool_words[0]))) {
     for (GLsizei i = 0; i < count_words; ++i)
