@@ -28,6 +28,8 @@ extern "C" {
 #include <gx2r/draw.h>
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
+#include <stdio.h>
 #include <whb/gfx.h>
 #include <stdlib.h>
 #include "gl_stats.h" /* times GX2DrawDone() */
@@ -3708,6 +3710,111 @@ void _gl_DetachShader(GLuint p, GLuint s) {
 
   maybe_destroy_shader(s);
 }
+/* GLSL uniform initializers ("uniform float weight[5] = float[](...)"):
+ * the linker sets them, and CafeGLSL hands back no values, so read the
+ * literals from the source. Only scalar and vector types whose initializer
+ * is made of plain literals; LearnOpenGL's bloom blur kept weight[] at 0. */
+static void apply_uniform_initializers(GLuint program, const char *source) {
+  if (!source || !g_gl_context) return;
+  size_t length = strlen(source);
+  char *text = (char *)malloc(length + 1);
+  if (!text) return;
+  /* Blank out comments. */
+  for (size_t i = 0; i <= length; ++i) {
+    if (source[i] == '/' && source[i + 1] == '/') {
+      while (i < length && source[i] != '\n') text[i++] = ' ';
+      text[i] = source[i];
+    } else if (source[i] == '/' && source[i + 1] == '*') {
+      while (i < length && !(source[i] == '*' && source[i + 1] == '/')) text[i++] = ' ';
+      if (i < length) { text[i++] = ' '; text[i] = ' '; }
+    } else {
+      text[i] = source[i];
+    }
+  }
+
+  GLuint saved_program = g_gl_context->bound_program;
+  g_gl_context->bound_program = program;
+  for (char *at = strstr(text, "uniform"); at; at = strstr(at + 7, "uniform")) {
+    if (at != text && (isalnum((unsigned char)at[-1]) || at[-1] == '_')) continue;
+    if (isalnum((unsigned char)at[7]) || at[7] == '_') continue;
+    char *end = strchr(at, ';');
+    char *equals = strchr(at, '=');
+    if (!end || !equals || equals > end) continue;
+
+    char type[16] = {0}, name[96] = {0};
+    if (sscanf(at + 7, " %15[A-Za-z0-9_] %95[A-Za-z0-9_]", type, name) != 2) continue;
+    if (!strcmp(type, "highp") || !strcmp(type, "mediump") || !strcmp(type, "lowp")) {
+      if (sscanf(at + 7, " %*s %15[A-Za-z0-9_] %95[A-Za-z0-9_]", type, name) != 2) continue;
+    }
+    int components = 0;
+    bool is_float = false, is_bool = false;
+    if (!strcmp(type, "float")) { components = 1; is_float = true; }
+    else if (!strcmp(type, "int") || !strcmp(type, "uint")) components = 1;
+    else if (!strcmp(type, "bool")) { components = 1; is_bool = true; }
+    else if (!strncmp(type, "vec", 3) && type[3] >= '2' && type[3] <= '4' && !type[4]) {
+      components = type[3] - '0'; is_float = true;
+    } else if ((type[0] == 'i' || type[0] == 'u' || type[0] == 'b') &&
+               !strncmp(type + 1, "vec", 3) && type[4] >= '2' && type[4] <= '4' && !type[5]) {
+      components = type[4] - '0'; is_bool = type[0] == 'b';
+    }
+    if (!components) continue;
+
+    /* The literals after '=', skipping identifiers (float[], vec3(...)). */
+    float floats[256];
+    GLint ints[256];
+    int count = 0;
+    bool plain = true;
+    for (char *c = equals + 1; c < end && count < 256;) {
+      if (isalpha((unsigned char)*c) || *c == '_') {
+        char *word = c;
+        while (c < end && (isalnum((unsigned char)*c) || *c == '_')) ++c;
+        size_t n = (size_t)(c - word);
+        if ((n == 4 && !strncmp(word, "true", 4)) || (n == 5 && !strncmp(word, "false", 5))) {
+          floats[count] = word[0] == 't' ? 1.0f : 0.0f;
+          ints[count++] = word[0] == 't' ? 1 : 0;
+        }
+        continue;
+      }
+      if (isdigit((unsigned char)*c) || *c == '.' ||
+          ((*c == '-' || *c == '+') && (isdigit((unsigned char)c[1]) || c[1] == '.'))) {
+        char *next = NULL;
+        double value = strtod(c, &next);
+        if (next == c) { ++c; continue; }
+        floats[count] = (float)value;
+        ints[count++] = (GLint)value;
+        c = next;
+        while (c < end && (*c == 'f' || *c == 'F' || *c == 'u' || *c == 'U')) ++c;
+        continue;
+      }
+      if (*c == '*' || *c == '/' || *c == '+' || *c == '-') plain = false; /* an expression */
+      ++c;
+    }
+    if (!plain || count == 0 || count % components) continue;
+
+    GLint location = _gl_GetUniformLocation(program, name);
+    if (location < 0) continue;
+    GLsizei elements = (GLsizei)(count / components);
+    if (is_float) {
+      switch (components) {
+        case 1: _gl_Uniform1fv(location, elements, floats); break;
+        case 2: _gl_Uniform2fv(location, elements, floats); break;
+        case 3: _gl_Uniform3fv(location, elements, floats); break;
+        default: _gl_Uniform4fv(location, elements, floats); break;
+      }
+    } else {
+      (void)is_bool; /* bools go through the int path, which stores ~0 for true */
+      switch (components) {
+        case 1: _gl_Uniform1iv(location, elements, ints); break;
+        case 2: _gl_Uniform2iv(location, elements, ints); break;
+        case 3: _gl_Uniform3iv(location, elements, ints); break;
+        default: _gl_Uniform4iv(location, elements, ints); break;
+      }
+    }
+  }
+  g_gl_context->bound_program = saved_program;
+  free(text);
+}
+
 void _gl_LinkProgram(GLuint p) {
   GLProgram *prog;
   GLShader *vertex_shader;
@@ -3804,6 +3911,8 @@ void _gl_LinkProgram(GLuint p) {
   }
 
   replace_owned_string(&prog->info_log, "");
+  apply_uniform_initializers(p, vertex_shader->source);
+  apply_uniform_initializers(p, pixel_shader->source);
 }
 void _gl_UseProgram(GLuint p) {
   if (!g_gl_context) return;
