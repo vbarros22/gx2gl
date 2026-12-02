@@ -3748,31 +3748,6 @@ void _gl_BlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
         copy_depth = false;
     }
 
-    {
-        /* TEMPORARY: LearnOpenGL 11.2 resolves a multisample framebuffer
-         * and still shows black; describe the first blits. */
-        static int logged = 0;
-        if (logged < 3 && (mask & GL_COLOR_BUFFER_BIT)) {
-            ++logged;
-            GX2ColorBuffer *rb = get_read_color_buffer();
-            uint32_t mip = 0, slice = 0;
-            GX2Surface *dst = get_draw_color_storage(0, &mip, &slice);
-            printf("gx2gl blit %d: read fbo %u draw fbo %u src fmt 0x%x aa %d %ux%u "
-                   "(format %d) cb aa %d cb image %p src image %p; dst active %d "
-                   "fmt 0x%x aa %d %ux%u storage %p (%ux%u fmt 0x%x tile %d)\n",
-                   logged, g_gl_context->bound_read_framebuffer,
-                   g_gl_context->bound_framebuffer, (unsigned)source_color.format,
-                   (int)source_color.aa, source_color.width, source_color.height,
-                   (int)source_color_format, rb ? (int)rb->surface.aa : -1,
-                   rb ? rb->surface.image : NULL, source_color.image,
-                   (int)destination_color_active[0],
-                   (unsigned)destination_colors[0].format,
-                   (int)destination_colors[0].aa, destination_colors[0].width,
-                   destination_colors[0].height, dst ? dst->image : NULL,
-                   dst ? dst->width : 0, dst ? dst->height : 0,
-                   dst ? (unsigned)dst->format : 0, dst ? (int)dst->tileMode : -1);
-        }
-    }
     g_blit_flip_source = g_gl_context->bound_read_framebuffer == 0;
     g_blit_flip_destination = g_gl_context->bound_framebuffer == 0;
 
@@ -3806,9 +3781,39 @@ void _gl_BlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
                 _gl_set_error(GL_INVALID_OPERATION);
                 return;
             }
-            GX2ResolveAAColorBuffer(source_buffer, destination_storage,
-                                    destination_mip, destination_slice);
-            GX2DrawDone();
+            if (destination_storage->tileMode == GX2_TILE_MODE_LINEAR_ALIGNED ||
+                destination_storage->tileMode == GX2_TILE_MODE_LINEAR_SPECIAL) {
+                /* The hardware resolves only into tiled surfaces: a linear
+                 * texture (11.2.anti_aliasing_offscreen's GL_RGB texture)
+                 * stayed black. Resolve into a tiled copy, then copy. */
+                GX2Surface tiled = source_buffer->surface;
+                tiled.aa = GX2_AA_MODE1X;
+                tiled.use = GX2_SURFACE_USE_TEXTURE_COLOR_BUFFER_TV;
+                tiled.tileMode = GX2_TILE_MODE_DEFAULT;
+                tiled.mipLevels = 1;
+                tiled.depth = 1;
+                tiled.image = NULL;
+                tiled.mipmaps = NULL;
+                tiled.resourceFlags = (GX2RResourceFlags)0;
+                GX2CalcSurfaceSizeAndAlignment(&tiled);
+                tiled.image = gl_mem_alloc(GL_MEM_TYPE_MEM2, tiled.imageSize,
+                                           tiled.alignment > 64 ? tiled.alignment : 64);
+                if (!tiled.image) {
+                    _gl_set_error(GL_OUT_OF_MEMORY);
+                    return;
+                }
+                GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, tiled.image,
+                              tiled.imageSize);
+                GX2ResolveAAColorBuffer(source_buffer, &tiled, 0, 0);
+                GX2CopySurface(&tiled, 0, 0, destination_storage,
+                               destination_mip, destination_slice);
+                GX2DrawDone();
+                gl_mem_free(GL_MEM_TYPE_MEM2, tiled.image);
+            } else {
+                GX2ResolveAAColorBuffer(source_buffer, destination_storage,
+                                        destination_mip, destination_slice);
+                GX2DrawDone();
+            }
             restore_context_after_surface_op();
             invalidate_surface_after_color_write(destination_storage);
             gl_framebuffer_mark_bound_color_buffer_dirty(index);
