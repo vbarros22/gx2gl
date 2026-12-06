@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include "gl_framebuffer.h"
 #include "gl_buffer.h"
 #include "gl_texture.h"
@@ -20,6 +21,8 @@ extern "C" {
 
 void GX2ExpandAAColorBuffer(GX2ColorBuffer *colorBuffer);
 void GX2ExpandDepthBuffer(GX2DepthBuffer *depthBuffer);
+void GX2ConvertDepthBufferToTextureSurface(GX2DepthBuffer *src, GX2Surface *dst,
+                                           uint32_t dstMip, uint32_t dstSlice);
 #ifdef __cplusplus
 }
 #endif
@@ -27,6 +30,7 @@ void GX2ExpandDepthBuffer(GX2DepthBuffer *depthBuffer);
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
+#include "gl_stats.h" /* times GX2DrawDone() */
 
 #ifndef GL_TEXTURE_CUBE_MAP_POSITIVE_X
 #define GL_TEXTURE_CUBE_MAP_POSITIVE_X 0x8515
@@ -93,8 +97,28 @@ typedef struct {
     bool color_buffer_owns_aux[8];
     GX2DepthBuffer db;
     bool depth_needs_expand;
+    /* A depth texture attachment is drawn into a tiled depth buffer
+     * (depth_target): the GPU can't use the texture's linear storage as a
+     * depth buffer. Before the texture is sampled the depth is converted to
+     * a tiled colour surface (depth_copy) and copied into it. */
+    bool depth_target_allocated;
+    GX2Surface depth_target;
+    GX2Surface depth_copy;
+    bool depth_needs_resolve;
     bool dirty;
 } GLFramebuffer;
+
+
+/*
+ * The row of the read framebuffer's surface that holds GL row y: the default
+ * framebuffer is stored top row first, framebuffer objects bottom row first
+ * (like textures; see emit_viewport_state()).
+ */
+static GLint read_row(GLint surface_height, GLint y) {
+    return g_gl_context && g_gl_context->bound_read_framebuffer == 0
+               ? surface_height - 1 - y
+               : y;
+}
 
 static GLFramebuffer g_framebuffers[MAX_FRAMEBUFFERS];
 static GLRenderbuffer g_renderbuffers[MAX_RENDERBUFFERS];
@@ -283,6 +307,16 @@ static void free_texture_color_target(GLTextureColorTarget *target) {
     memset(target, 0, sizeof(*target));
 }
 
+static void free_framebuffer_depth_target(GLFramebuffer *fb) {
+    if (!fb) return;
+    if (fb->depth_target_allocated) {
+        free_surface_storage(&fb->depth_target);
+        free_surface_storage(&fb->depth_copy);
+    }
+    fb->depth_target_allocated = false;
+    fb->depth_needs_resolve = false;
+}
+
 static void free_framebuffer_texture_target(GLFramebuffer *fb, uint32_t index) {
     if (!fb || index >= 8) return;
     free_texture_color_target(&fb->texture_targets[index]);
@@ -318,8 +352,14 @@ static void invalidate_surface_after_color_write(const GX2Surface *surface) {
     invalidate_surface_after_write(surface, false);
 }
 
+/* Counts surface operations, so gl_flush_state() can tell whether binding
+ * textures ran one (and redo the state it reloaded). */
+extern "C" { uint32_t g_gl_surface_op_count = 0; }
+
 static void restore_context_after_surface_op(void) {
     GX2ContextState *state = WHBGfxGetTVContextState();
+
+    ++g_gl_surface_op_count;
 
     if (!state) state = WHBGfxGetDRCContextState();
     if (state) GX2SetContextState(state);
@@ -500,12 +540,22 @@ static void resolve_framebuffer_texture_targets(GLFramebuffer *fb) {
         }
 
         target = &fb->texture_targets[i];
+        g_gl_wait_tag_w = texture->surface.width;
+        g_gl_wait_tag_h = texture->surface.height;
+        g_gl_wait_tag_fmt = texture->surface.format;
         GX2DrawDone();
         if (texture->surface.aa != GX2_AA_MODE1X) {
             GX2ExpandAAColorBuffer(&fb->cb[i]);
             GX2DrawDone();
             restore_context_after_surface_op();
-        } else if (target->allocated && target->surface.image) {
+        } else if (target->allocated && target->surface.image &&
+                   target->surface.format == texture->surface.format &&
+                   target->surface.width ==
+                       texture_level_extent(texture->surface.width,
+                                            fb->color_attachments[i].level) &&
+                   target->surface.height ==
+                       texture_level_extent(texture->surface.height,
+                                            fb->color_attachments[i].level)) {
             uint32_t slice = attachment_view_slice(&fb->color_attachments[i]);
             GX2CopySurface(&target->surface, 0, slice,
                            &texture->surface,
@@ -640,7 +690,9 @@ static bool build_texture_attachment_read_surface(const GLAttachmentRef *attachm
                      ? (uint8_t *)source->image
                      : (source->mipmaps
                             ? (uint8_t *)source->mipmaps +
-                                  source->mipLevelOffset[attachment->level - 1]
+                                  (attachment->level == 1
+                                       ? 0
+                                       : source->mipLevelOffset[attachment->level - 1])
                             : NULL);
     if (!level_base) return false;
 
@@ -776,7 +828,9 @@ static GLRenderbuffer *get_renderbuffer(GLuint id) {
 
 static bool is_depth_internal_format(GLint internal_format) {
     switch (internal_format) {
-    case GL_DEPTH_COMPONENT: case GL_DEPTH_COMPONENT32F: case GL_DEPTH_STENCIL: case GL_DEPTH24_STENCIL8: return true;
+    case GL_DEPTH_COMPONENT: case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24:
+    case GL_DEPTH_COMPONENT32: case GL_DEPTH_COMPONENT32F:
+    case GL_DEPTH_STENCIL: case GL_DEPTH24_STENCIL8: case GL_DEPTH32F_STENCIL8: return true;
     default: return false;
     }
 }
@@ -825,7 +879,12 @@ static GLint renderbuffer_component_bits(GLint internal_format, GLenum component
                 component == GL_RENDERBUFFER_GREEN_SIZE ||
                 component == GL_RENDERBUFFER_BLUE_SIZE ||
                 component == GL_RENDERBUFFER_ALPHA_SIZE) ? 32 : 0;
+    case GL_DEPTH_COMPONENT16:
+        return component == GL_RENDERBUFFER_DEPTH_SIZE ? 16 : 0;
+    case GL_DEPTH_COMPONENT24:
+        return component == GL_RENDERBUFFER_DEPTH_SIZE ? 24 : 0;
     case GL_DEPTH_COMPONENT:
+    case GL_DEPTH_COMPONENT32:
     case GL_DEPTH_COMPONENT32F:
         return component == GL_RENDERBUFFER_DEPTH_SIZE ? 32 : 0;
     case GL_DEPTH_STENCIL:
@@ -936,7 +995,8 @@ static bool get_renderbuffer_format_info(GLenum internalformat, GX2SurfaceFormat
         *gx2_format = GX2_SURFACE_FORMAT_FLOAT_R32_G32_B32_A32;
         *surface_use = (GX2SurfaceUse)(GX2_SURFACE_USE_TEXTURE | GX2_SURFACE_USE_COLOR_BUFFER);
         *is_depth = false; return true;
-    case GL_DEPTH_COMPONENT: case GL_DEPTH_COMPONENT32F:
+    case GL_DEPTH_COMPONENT: case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24:
+    case GL_DEPTH_COMPONENT32: case GL_DEPTH_COMPONENT32F:
         *gx2_format = GX2_SURFACE_FORMAT_FLOAT_R32;
         *surface_use = (GX2SurfaceUse)(GX2_SURFACE_USE_TEXTURE | GX2_SURFACE_USE_DEPTH_BUFFER);
         *is_depth = true; return true;
@@ -987,8 +1047,11 @@ static void apply_framebuffer_output_state(GLFramebuffer *fb, bool is_default) {
 
     GX2SetTargetChannelMasks(masks[0], masks[1], masks[2], masks[3],
                              masks[4], masks[5], masks[6], masks[7]);
-    GX2SetColorControl(logic_op, blend_enable,
-                       active_target_count > 1 ? GX2_ENABLE : GX2_DISABLE,
+    /* No multi-write: it copies output 0 to every target, so a shader with
+     * "layout(location = 1) out" (LearnOpenGL's bloom bright pass) wrote its
+     * scene color to both. Outputs a shader doesn't write are undefined. */
+    (void)active_target_count;
+    GX2SetColorControl(logic_op, blend_enable, GX2_DISABLE,
                        active_target_mask != 0 ? GX2_ENABLE : GX2_DISABLE);
 }
 
@@ -1008,6 +1071,76 @@ static void init_depth_buffer_from_surface_view(GX2DepthBuffer *db,
 
 static void init_depth_buffer_from_surface(GX2DepthBuffer *db, const GX2Surface *s) {
     init_depth_buffer_from_surface_view(db, s, 0, 0, 1);
+}
+
+static bool create_depth_target_surface(GX2Surface *surface, const GX2Surface *like,
+                                        uint32_t width, uint32_t height, bool depth,
+                                        GLint internal_format) {
+    memset(surface, 0, sizeof(*surface));
+    surface->dim = GX2_SURFACE_DIM_TEXTURE_2D;
+    surface->width = width;
+    surface->height = height;
+    surface->depth = 1;
+    surface->mipLevels = 1;
+    surface->format = like->format;
+    surface->aa = GX2_AA_MODE1X;
+    surface->use = depth ? (GX2SurfaceUse)(GX2_SURFACE_USE_DEPTH_BUFFER | GX2_SURFACE_USE_TEXTURE)
+                         : (GX2SurfaceUse)(GX2_SURFACE_USE_COLOR_BUFFER | GX2_SURFACE_USE_TEXTURE);
+    surface->tileMode = GX2_TILE_MODE_DEFAULT;
+    GX2CalcSurfaceSizeAndAlignment(surface);
+    if (!GX2RCreateSurface(surface, build_framebuffer_surface_flags(internal_format, depth, true))) {
+        memset(surface, 0, sizeof(*surface));
+        return false;
+    }
+    return true;
+}
+
+/* Points fb->db at a tiled depth buffer for a 2D depth texture attachment.
+ * Returns false when the attachment isn't one this handles. */
+static bool setup_texture_depth_target(GLFramebuffer *fb, const GLAttachmentRef *attachment,
+                                       const GX2Texture *texture) {
+    if (!fb || !attachment || !texture || !texture->surface.image ||
+        texture->surface.dim != GX2_SURFACE_DIM_TEXTURE_2D ||
+        texture->surface.aa != GX2_AA_MODE1X || attachment->level < 0 ||
+        (uint32_t)attachment->level >= texture->surface.mipLevels) {
+        return false;
+    }
+    uint32_t width = texture_level_extent(texture->surface.width, attachment->level);
+    uint32_t height = texture_level_extent(texture->surface.height, attachment->level);
+    if (!fb->depth_target_allocated || fb->depth_target.width != width ||
+        fb->depth_target.height != height ||
+        fb->depth_target.format != texture->surface.format) {
+        GLint internal_format = gl_get_texture_internal_format(attachment->object);
+        free_framebuffer_depth_target(fb);
+        if (!create_depth_target_surface(&fb->depth_target, &texture->surface,
+                                         width, height, true, internal_format)) {
+            return false;
+        }
+        if (!create_depth_target_surface(&fb->depth_copy, &texture->surface,
+                                         width, height, false, internal_format)) {
+            free_surface_storage(&fb->depth_target);
+            return false;
+        }
+        fb->depth_target_allocated = true;
+    }
+    init_depth_buffer_from_surface(&fb->db, &fb->depth_target);
+    return true;
+}
+
+static void resolve_framebuffer_depth_texture(GLFramebuffer *fb) {
+    if (!fb || !fb->depth_needs_resolve || !fb->depth_target_allocated) return;
+    fb->depth_needs_resolve = false;
+    if (fb->depth_attachment.kind != GL_ATTACHMENT_KIND_TEXTURE) return;
+    GX2Texture *texture = gl_get_gx2_texture(fb->depth_attachment.object);
+    if (!texture || !texture->surface.image) return;
+    GX2DrawDone();
+    GX2ConvertDepthBufferToTextureSurface(&fb->db, &fb->depth_copy, 0, 0);
+    GX2CopySurface(&fb->depth_copy, 0, 0, &texture->surface,
+                   (uint32_t)fb->depth_attachment.level,
+                   attachment_view_slice(&fb->depth_attachment));
+    GX2DrawDone();
+    restore_context_after_surface_op();
+    invalidate_surface_after_color_write(&texture->surface);
 }
 
 typedef struct {
@@ -1182,10 +1315,11 @@ static GX2ColorBuffer *get_read_color_buffer(void) {
                 }
             }
             memset(&fb->db, 0, sizeof(fb->db));
+            if (fb->depth_attachment.kind != GL_ATTACHMENT_KIND_TEXTURE) free_framebuffer_depth_target(fb);
             if (attachment_ref_present(&fb->depth_attachment)) {
                 if (fb->depth_attachment.kind == GL_ATTACHMENT_KIND_TEXTURE) {
                     GX2Texture *t = gl_get_gx2_texture(fb->depth_attachment.object);
-                    if (t) init_depth_buffer_from_surface_view(
+                    if (t && !setup_texture_depth_target(fb, &fb->depth_attachment, t)) init_depth_buffer_from_surface_view(
                                &fb->db, &t->surface, fb->depth_attachment.level,
                                attachment_view_slice(&fb->depth_attachment),
                                attachment_view_count(&fb->depth_attachment,
@@ -1264,16 +1398,59 @@ static GX2ColorBuffer *get_default_color_buffer(void) {
     return preferred && preferred->surface.image ? preferred : NULL;
 }
 
+/* WHB's depth buffers are FLOAT_R32: depth without stencil, so the stencil
+ * test never did anything on the default framebuffer. GL's default
+ * framebuffer has 24-bit depth and 8-bit stencil; keep one of those per
+ * screen, sized like WHB's. */
+static GX2DepthBuffer g_default_depth_stencil[2];
+
+static GX2DepthBuffer *default_depth_stencil_like(GX2DepthBuffer *whb, int screen) {
+    GX2DepthBuffer *db = &g_default_depth_stencil[screen];
+
+    if (!whb || !whb->surface.image) return whb;
+    if (whb->surface.format == GX2_SURFACE_FORMAT_UNORM_R24_X8) return whb;
+    if (db->surface.image && db->surface.width == whb->surface.width &&
+        db->surface.height == whb->surface.height &&
+        db->surface.aa == whb->surface.aa)
+        return db;
+
+    if (db->surface.image) free_surface_storage(&db->surface);
+    GX2Surface surface;
+    memset(&surface, 0, sizeof(surface));
+    surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+    surface.width = whb->surface.width;
+    surface.height = whb->surface.height;
+    surface.depth = 1;
+    surface.mipLevels = 1;
+    surface.format = GX2_SURFACE_FORMAT_UNORM_R24_X8;
+    surface.aa = whb->surface.aa;
+    surface.use = GX2_SURFACE_USE_DEPTH_BUFFER;
+    surface.tileMode = GX2_TILE_MODE_DEFAULT;
+    GX2CalcSurfaceSizeAndAlignment(&surface);
+    if (!GX2RCreateSurface(&surface, build_framebuffer_surface_flags(
+                                         GL_DEPTH24_STENCIL8, true, false))) {
+        memset(db, 0, sizeof(*db));
+        return whb;  /* no stencil, as before */
+    }
+    init_depth_buffer_from_surface(db, &surface);
+    db->depthClear = whb->depthClear;
+    db->stencilClear = 0;
+    GX2InitDepthBufferRegs(db);
+    return db;
+}
+
 static GX2DepthBuffer *get_default_depth_buffer(void) {
-    GX2DepthBuffer *preferred = g_default_framebuffer_uses_drc ? WHBGfxGetDRCDepthBuffer()
-                                                               : WHBGfxGetTVDepthBuffer();
+    bool drc = g_default_framebuffer_uses_drc;
+    GX2DepthBuffer *preferred = drc ? WHBGfxGetDRCDepthBuffer() : WHBGfxGetTVDepthBuffer();
     if (preferred && preferred->surface.image && preferred->surface.width > 0 &&
         preferred->surface.height > 0) {
-        return preferred;
+        return default_depth_stencil_like(preferred, drc ? 1 : 0);
     }
-    preferred = g_default_framebuffer_uses_drc ? WHBGfxGetTVDepthBuffer()
-                                               : WHBGfxGetDRCDepthBuffer();
-    return preferred && preferred->surface.image ? preferred : NULL;
+    drc = !drc;
+    preferred = drc ? WHBGfxGetDRCDepthBuffer() : WHBGfxGetTVDepthBuffer();
+    return preferred && preferred->surface.image
+               ? default_depth_stencil_like(preferred, drc ? 1 : 0)
+               : NULL;
 }
 
 void gl_framebuffer_init(void) {
@@ -1292,6 +1469,7 @@ void gl_framebuffer_shutdown(void) {
             for (uint32_t j = 0; j < 8; ++j) {
                 free_framebuffer_texture_target(fb, j);
             }
+            free_framebuffer_depth_target(fb);
         }
     }
     for (uint32_t i = 1; i < MAX_RENDERBUFFERS; ++i) {
@@ -1398,6 +1576,7 @@ void _gl_DeleteFramebuffers(GLsizei n, const GLuint *fbs) {
                 for (uint32_t j = 0; j < 8; ++j) {
                     free_framebuffer_texture_target(&g_framebuffers[id], j);
                 }
+                free_framebuffer_depth_target(&g_framebuffers[id]);
             }
             memset(&g_framebuffers[id], 0, sizeof(GLFramebuffer));
         }
@@ -1888,7 +2067,7 @@ static GLboolean ReadSignedNormalizedColor(GLint x, GLint y,
                         Source->format == GX2_SURFACE_FORMAT_SNORM_R16_G16_B16_A16;
     if (Success) {
         for (GLsizei Row = 0; Row < height; ++Row) {
-            GLint SourceY = (GLint)Source->height - 1 - (y + Row);
+            GLint SourceY = read_row((GLint)Source->height, y + Row);
             for (GLsizei Column = 0; Column < width; ++Column) {
                 GLint SourceX = x + Column;
                 size_t DestinationIndex = ((size_t)Row * (size_t)width +
@@ -1982,7 +2161,7 @@ static GLboolean ReadFloatingColor(GLint X, GLint Y, GLsizei Width,
     const bool OpaqueAlpha = InternalFormat == GL_RGB16F ||
                              InternalFormat == GL_RGB32F;
     for (GLsizei Row = 0; Row < Height; ++Row) {
-        const GLint SourceY = (GLint)Source->height - 1 - (Y + Row);
+        const GLint SourceY = read_row((GLint)Source->height, Y + Row);
         for (GLsizei Column = 0; Column < Width; ++Column) {
             float *Pixel = Destination +
                 ((size_t)Row * (size_t)Width + (size_t)Column) * 4u;
@@ -2131,7 +2310,7 @@ static GLboolean ReadIntegerColor(GLint X, GLint Y, GLsizei Width,
         InternalFormat == GL_RGB32I || InternalFormat == GL_RGB8UI ||
         InternalFormat == GL_RGB16UI || InternalFormat == GL_RGB32UI;
     for (GLsizei Row = 0; Row < Height; ++Row) {
-        const GLint SourceY = (GLint)Source->height - 1 - (Y + Row);
+        const GLint SourceY = read_row((GLint)Source->height, Y + Row);
         for (GLsizei Column = 0; Column < Width; ++Column) {
             const GLint SourceX = X + Column;
             int64_t *Pixel = Destination +
@@ -2884,9 +3063,25 @@ static GX2Surface *get_draw_color_storage(uint32_t draw_buffer,
     attachment = &g_framebuffers[framebuffer].color_attachments[attachment_index];
     if (attachment->kind == GL_ATTACHMENT_KIND_TEXTURE) {
         GX2Texture *texture = gl_get_gx2_texture(attachment->object);
+        GLTextureColorTarget *target =
+            &g_framebuffers[framebuffer].texture_targets[attachment_index];
         if (!texture) return NULL;
-        *mip = (uint32_t)attachment->level;
         *slice = attachment_view_slice(attachment);
+        /* Draws to a texture attachment go to its tiled render target, which
+         * is copied into the texture when the texture is sampled (and marked
+         * for that after this write). Writing the texture itself would be
+         * overwritten by that copy: a multisample resolve into a texture
+         * framebuffer came out black. */
+        if (target->allocated && target->surface.image &&
+            target->surface.format == texture->surface.format &&
+            target->surface.width ==
+                texture_level_extent(texture->surface.width, attachment->level) &&
+            target->surface.height ==
+                texture_level_extent(texture->surface.height, attachment->level)) {
+            *mip = 0;
+            return &target->surface;
+        }
+        *mip = (uint32_t)attachment->level;
         return &texture->surface;
     }
     if (attachment->kind == GL_ATTACHMENT_KIND_RENDERBUFFER) {
@@ -3013,16 +3208,28 @@ static uint32_t surface_bytes_per_pixel(GX2SurfaceFormat format) {
     }
 }
 
-static uint8_t *surface_texel(GX2Surface *surface, GLint x, GLint y) {
+/* Blits write the draw framebuffer (surface_texel) and read the read
+ * framebuffer (surface_texel_const); either is flipped only when it's the
+ * default one. */
+static bool g_blit_flip_destination = true;
+static bool g_blit_flip_source = true;
+
+static uint8_t *surface_texel_rows(GX2Surface *surface, GLint x, GLint y,
+                                   bool flipped) {
     uint32_t bytes = surface_bytes_per_pixel(surface->format);
-    uint32_t surface_y = surface->height - 1u - (uint32_t)y;
+    uint32_t surface_y = flipped ? surface->height - 1u - (uint32_t)y
+                                 : (uint32_t)y;
     return (uint8_t *)surface->image +
            (((size_t)surface_y * (size_t)surface->pitch + (size_t)x) * bytes);
 }
 
+static uint8_t *surface_texel(GX2Surface *surface, GLint x, GLint y) {
+    return surface_texel_rows(surface, x, y, g_blit_flip_destination);
+}
+
 static const uint8_t *surface_texel_const(const GX2Surface *surface,
                                           GLint x, GLint y) {
-    return surface_texel((GX2Surface *)surface, x, y);
+    return surface_texel_rows((GX2Surface *)surface, x, y, g_blit_flip_source);
 }
 
 static void read_color_texel(const GX2Surface *surface, GLint internal_format,
@@ -3402,6 +3609,35 @@ static bool blit_sample_rules_match(const GX2Surface *source,
     return true;
 }
 
+/* Depth blits between two framebuffers whose depth textures have tiled
+ * depth targets (setup_texture_depth_target()), over the whole of both:
+ * a GPU surface copy instead of staging both through the CPU, which took
+ * about a second for a 864x1008 depth buffer. */
+static bool blit_depth_targets_on_gpu(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
+                                      GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1) {
+    GLuint read_id = g_gl_context->bound_read_framebuffer;
+    GLuint draw_id = g_gl_context->bound_framebuffer;
+    if (read_id == 0 || draw_id == 0 || read_id >= MAX_FRAMEBUFFERS ||
+        draw_id >= MAX_FRAMEBUFFERS || read_id == draw_id) return false;
+    GLFramebuffer *src = &g_framebuffers[read_id];
+    GLFramebuffer *dst = &g_framebuffers[draw_id];
+    if (!src->in_use || !dst->in_use || !src->depth_target_allocated ||
+        !dst->depth_target_allocated) return false;
+    const GX2Surface *a = &src->depth_target;
+    GX2Surface *b = &dst->depth_target;
+    if (a->width != b->width || a->height != b->height || a->format != b->format)
+        return false;
+    if (srcX0 != 0 || srcY0 != 0 || dstX0 != 0 || dstY0 != 0 ||
+        srcX1 != (GLint)a->width || dstX1 != (GLint)a->width ||
+        srcY1 != (GLint)a->height || dstY1 != (GLint)a->height) return false;
+    GX2Invalidate(GX2_INVALIDATE_MODE_DEPTH_BUFFER, a->image, a->imageSize);
+    GX2CopySurface(a, 0, 0, b, 0, 0);
+    GX2Invalidate(GX2_INVALIDATE_MODE_DEPTH_BUFFER, b->image, b->imageSize);
+    restore_context_after_surface_op();
+    dst->depth_needs_resolve = true;
+    return true;
+}
+
 void _gl_BlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
                          GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
                          GLbitfield mask, GLenum filter) {
@@ -3509,6 +3745,15 @@ void _gl_BlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
     if (srcX0 == srcX1 || srcY0 == srcY1 ||
         dstX0 == dstX1 || dstY0 == dstY1 || mask == 0) return;
 
+    if (copy_depth && !copy_stencil &&
+        blit_depth_targets_on_gpu(srcX0, srcY0, srcX1, srcY1,
+                                  dstX0, dstY0, dstX1, dstY1)) {
+        copy_depth = false;
+    }
+
+    g_blit_flip_source = g_gl_context->bound_read_framebuffer == 0;
+    g_blit_flip_destination = g_gl_context->bound_framebuffer == 0;
+
     if ((mask & GL_COLOR_BUFFER_BIT) && source_color_format != 0 &&
         source_color.aa != GX2_AA_MODE1X) {
         GX2ColorBuffer *source_buffer = get_read_color_buffer();
@@ -3539,9 +3784,39 @@ void _gl_BlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
                 _gl_set_error(GL_INVALID_OPERATION);
                 return;
             }
-            GX2ResolveAAColorBuffer(source_buffer, destination_storage,
-                                    destination_mip, destination_slice);
-            GX2DrawDone();
+            if (destination_storage->tileMode == GX2_TILE_MODE_LINEAR_ALIGNED ||
+                destination_storage->tileMode == GX2_TILE_MODE_LINEAR_SPECIAL) {
+                /* The hardware resolves only into tiled surfaces: a linear
+                 * texture (11.2.anti_aliasing_offscreen's GL_RGB texture)
+                 * stayed black. Resolve into a tiled copy, then copy. */
+                GX2Surface tiled = source_buffer->surface;
+                tiled.aa = GX2_AA_MODE1X;
+                tiled.use = GX2_SURFACE_USE_TEXTURE_COLOR_BUFFER_TV;
+                tiled.tileMode = GX2_TILE_MODE_DEFAULT;
+                tiled.mipLevels = 1;
+                tiled.depth = 1;
+                tiled.image = NULL;
+                tiled.mipmaps = NULL;
+                tiled.resourceFlags = (GX2RResourceFlags)0;
+                GX2CalcSurfaceSizeAndAlignment(&tiled);
+                tiled.image = gl_mem_alloc(GL_MEM_TYPE_MEM2, tiled.imageSize,
+                                           tiled.alignment > 64 ? tiled.alignment : 64);
+                if (!tiled.image) {
+                    _gl_set_error(GL_OUT_OF_MEMORY);
+                    return;
+                }
+                GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, tiled.image,
+                              tiled.imageSize);
+                GX2ResolveAAColorBuffer(source_buffer, &tiled, 0, 0);
+                GX2CopySurface(&tiled, 0, 0, destination_storage,
+                               destination_mip, destination_slice);
+                GX2DrawDone();
+                gl_mem_free(GL_MEM_TYPE_MEM2, tiled.image);
+            } else {
+                GX2ResolveAAColorBuffer(source_buffer, destination_storage,
+                                        destination_mip, destination_slice);
+                GX2DrawDone();
+            }
             restore_context_after_surface_op();
             invalidate_surface_after_color_write(destination_storage);
             gl_framebuffer_mark_bound_color_buffer_dirty(index);
@@ -3975,10 +4250,11 @@ void gl_bind_framebuffers(void) {
             }
         }
         memset(&fb->db, 0, sizeof(fb->db));
+        if (fb->depth_attachment.kind != GL_ATTACHMENT_KIND_TEXTURE) free_framebuffer_depth_target(fb);
         if (attachment_ref_present(&fb->depth_attachment)) {
             if (fb->depth_attachment.kind == GL_ATTACHMENT_KIND_TEXTURE) {
                 GX2Texture *t = gl_get_gx2_texture(fb->depth_attachment.object);
-                if (t) init_depth_buffer_from_surface_view(
+                if (t && !setup_texture_depth_target(fb, &fb->depth_attachment, t)) init_depth_buffer_from_surface_view(
                            &fb->db, &t->surface, fb->depth_attachment.level,
                            attachment_view_slice(&fb->depth_attachment),
                            attachment_view_count(&fb->depth_attachment,
@@ -4091,6 +4367,7 @@ void gl_framebuffer_mark_bound_color_dirty(void) {
         fb->db.surface.aa != GX2_AA_MODE1X) {
         fb->depth_needs_expand = true;
     }
+    if (fb->depth_target_allocated) fb->depth_needs_resolve = true;
 }
 
 void gl_framebuffer_mark_bound_color_buffer_dirty(GLuint index) {
@@ -4112,6 +4389,7 @@ void gl_framebuffer_mark_bound_color_buffer_dirty(GLuint index) {
         fb->db.surface.aa != GX2_AA_MODE1X) {
         fb->depth_needs_expand = true;
     }
+    if (fb->depth_target_allocated) fb->depth_needs_resolve = true;
 }
 
 void gl_framebuffer_sync_bound_color_targets(void) {
@@ -4135,6 +4413,11 @@ void gl_framebuffer_sync_texture_for_sampling(GLuint texture) {
                 break;
             }
         }
+        if (fb->depth_needs_resolve &&
+            fb->depth_attachment.kind == GL_ATTACHMENT_KIND_TEXTURE &&
+            fb->depth_attachment.object == texture) {
+            resolve_framebuffer_depth_texture(fb);
+        }
         if (fb->depth_needs_expand &&
             ((fb->depth_attachment.kind == GL_ATTACHMENT_KIND_TEXTURE &&
               fb->depth_attachment.object == texture) ||
@@ -4145,6 +4428,50 @@ void gl_framebuffer_sync_texture_for_sampling(GLuint texture) {
             GX2DrawDone();
             restore_context_after_surface_op();
             fb->depth_needs_expand = false;
+        }
+    }
+}
+
+/* A deleted texture's name is reused by the next glGenTextures. Attachments
+ * are kept by name, so without this a stale render target of a deleted
+ * texture got resolved (GX2CopySurface) into whatever texture took the name
+ * next: wrong contents on screen and writes past a smaller new surface. */
+void gl_framebuffer_forget_texture(GLuint texture) {
+    if (texture == 0) return;
+    for (uint32_t i = 0; i < MAX_FRAMEBUFFERS; ++i) {
+        GLFramebuffer *fb = &g_framebuffers[i];
+        bool detached = false;
+        if (!fb->in_use) continue;
+        for (uint32_t j = 0; j < 8; ++j) {
+            if (fb->color_attachments[j].kind == GL_ATTACHMENT_KIND_TEXTURE &&
+                fb->color_attachments[j].object == texture) {
+                clear_attachment_ref(&fb->color_attachments[j]);
+                free_framebuffer_texture_target(fb, j);
+                detached = true;
+            }
+        }
+        if (fb->depth_attachment.kind == GL_ATTACHMENT_KIND_TEXTURE &&
+            fb->depth_attachment.object == texture) {
+            clear_attachment_ref(&fb->depth_attachment);
+            detached = true;
+        }
+        if (fb->stencil_attachment.kind == GL_ATTACHMENT_KIND_TEXTURE &&
+            fb->stencil_attachment.object == texture) {
+            clear_attachment_ref(&fb->stencil_attachment);
+            detached = true;
+        }
+        if (!detached) continue;
+        if (fb->depth_attachment.kind == GL_ATTACHMENT_KIND_NONE &&
+            fb->stencil_attachment.kind == GL_ATTACHMENT_KIND_NONE) {
+            free_framebuffer_depth_target(fb);
+            memset(&fb->db, 0, sizeof(fb->db));
+            fb->depth_needs_expand = false;
+        }
+        fb->dirty = true;
+        if (g_gl_context &&
+            (g_gl_context->bound_framebuffer == i ||
+             g_gl_context->bound_read_framebuffer == i)) {
+            g_gl_context->dirty_flags |= GL_DIRTY_FRAMEBUFFER;
         }
     }
 }
@@ -4231,7 +4558,7 @@ GLboolean gl_read_color_pixels_red32(GLint x, GLint y,
 
     for (GLsizei row = 0; row < height; ++row) {
         GLint gl_y = y + row;
-        GLint src_y = (GLint)read_surface->height - 1 - gl_y;
+        GLint src_y = read_row((GLint)read_surface->height, gl_y);
         if (src_y < 0 || src_y >= (GLint)read_surface->height) continue;
 
         for (GLsizei col = 0; col < width; ++col) {
@@ -4408,7 +4735,7 @@ static GLboolean ReadNormalizedColor16(GLint x, GLint y, GLsizei width,
     } else {
         uint16_t *Destination = (uint16_t *)pixels;
         for (GLsizei Row = 0; Row < height; ++Row) {
-            GLint SourceY = (GLint)Source->height - 1 - (y + Row);
+            GLint SourceY = read_row((GLint)Source->height, y + Row);
             for (GLsizei Column = 0; Column < width; ++Column) {
                 uint16_t *Pixel = Destination +
                     ((size_t)Row * (size_t)width + (size_t)Column) * 4u;
@@ -4491,7 +4818,7 @@ GLboolean gl_read_color_pixels_rgba8(GLint x, GLint y, GLsizei width, GLsizei he
 
     for (GLsizei row = 0; row < height; ++row) {
         GLint gl_y = y + row;
-        GLint src_y = (GLint)read_surface->height - 1 - gl_y;
+        GLint src_y = read_row((GLint)read_surface->height, gl_y);
         if (src_y < 0 || src_y >= (GLint)read_surface->height) continue;
 
         for (GLsizei col = 0; col < width; ++col) {

@@ -7,6 +7,7 @@
 #include "gl_vao.h"
 #include "endian/endian.h"
 #include "mem/gl_mem.h"
+#include "state/gl_state.h"
 #include "gl_texture.h"
 #include "Platform/WiiU_Log.hpp"
 
@@ -14,6 +15,8 @@
 extern "C" {
 #endif
 #include <coreinit/cache.h>
+#include <coreinit/debug.h>
+#include <gx2/event.h>
 #include <gfd.h>
 #include <gx2/draw.h>
 #include <gx2/mem.h>
@@ -25,8 +28,11 @@ extern "C" {
 #include <gx2r/draw.h>
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
+#include <stdio.h>
 #include <whb/gfx.h>
 #include <stdlib.h>
+#include "gl_stats.h" /* times GX2DrawDone() */
 
 #define MAX_PROGRAMS 512
 #define MAX_SHADERS 512
@@ -36,6 +42,11 @@ extern "C" {
 #define GL_LOCATION_KIND_SAMPLER 0x40000000u
 #define GL_LOCATION_KIND_DIRECT 0x20000000u
 #define GL_LOCATION_BLOCK_MASK 0x3FFFu
+/* A uniform or sampler only the geometry shader uses. Both kind bits set, which
+ * no vertex or pixel location ever has; the low bits index the program's
+ * geometry-only list.
+ */
+#define GL_LOCATION_GEOMETRY_ONLY (GL_LOCATION_KIND_SAMPLER | GL_LOCATION_KIND_DIRECT)
 #define GX2GL_INFO_LOG_CAPACITY 4096
 #define GX2GL_CAFEGLSL_VIRTUAL_UNIFORM_BLOCK_LOCATION 15u
 #define GX2GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS 64u
@@ -161,8 +172,10 @@ typedef struct {
   char *name;
   int32_t vertex_block_index;
   int32_t pixel_block_index;
+  int32_t geometry_block_index;
   uint32_t vertex_size;
   uint32_t pixel_size;
+  uint32_t geometry_size;
   GLuint binding_point;
   bool implicit;
 } ProgramUniformBlock;
@@ -187,6 +200,18 @@ typedef struct {
   GLenum type;
   uint32_t component_count;
 } ProgramTransformFeedbackVarying;
+
+#define GX2GL_FETCH_SHADER_CACHE_SIZE 4
+
+typedef struct {
+  bool valid;
+  uint32_t attrib_count;
+  GX2AttribStream streams[GL33_MAX_VERTEX_ATTRIBS];
+  GX2FetchShader shader;
+  void *program;
+  uint32_t program_size;
+  uint32_t last_used;
+} ProgramFetchShaderEntry;
 
 typedef struct {
   bool in_use;
@@ -234,11 +259,32 @@ typedef struct {
   GLuint tf_required_binding_count;
   bool tf_stream_out_ready;
   ProgramAttribReflection attrib_reflection[GL33_MAX_VERTEX_ATTRIBS];
-  GX2FetchShader dynamic_fetch_shader;
-  void *dynamic_fetch_shader_program;
-  uint32_t dynamic_fetch_shader_program_size;
-  uint32_t dynamic_fetch_shader_attrib_count;
+  /* Fetch shaders built for the vertex layouts this program has drawn with.
+   * The GPU reads a fetch shader when it runs the draw, possibly a frame later,
+   * so a built one is never rewritten while it may still be in use.
+   */
+  ProgramFetchShaderEntry fetch_shaders[GX2GL_FETCH_SHADER_CACHE_SIZE];
+  uint32_t fetch_shader_clock;
   char *attrib_binding_names[GL33_MAX_VERTEX_ATTRIBS];
+  /* Set when the program links with a geometry shader. The program owns all
+   * three stages; owned_group points at its vertex and pixel shaders.
+   */
+  gx2gl_cafeglsl_geometry_set_t geometry_set;
+  /* Loose geometry uniforms, mirrored from the program's uniform values. */
+  uint8_t *gs_virtual_shadow;
+  uint32_t gs_virtual_shadow_size;
+  uint32_t gs_virtual_slot;
+  GLint *gs_uniform_sources;     /* per gs->uniformVars: location to mirror, or -1 */
+  GLint *gs_sampler_sources;     /* per gs->samplerVars: location giving the unit */
+  GLenum *gs_sampler_targets;    /* per gs->samplerVars */
+  uint32_t *gs_only_entries;     /* geometry-only uniforms: index | 0x80000000 for samplers */
+  uint32_t gs_only_count;
+  /* Public uniform location - 1 -> internal location, pixel twin and array
+   * element, built on first use: working it out walks every active uniform
+   * and compares names, far too slow to repeat for each glUniform* call. */
+  struct ResolvedUniformLocation *resolved_locations;
+  uint32_t resolved_location_count;
+  bool resolved_locations_valid;
 } GLProgram;
 
 static GLShader g_shaders[MAX_SHADERS];
@@ -246,8 +292,32 @@ static GLProgram g_programs[MAX_PROGRAMS];
 static bool g_shader_mode_valid = false;
 static GX2ShaderMode g_shader_mode = GX2_SHADER_MODE_UNIFORM_REGISTER;
 
+/* Geometry shader mode clears SQ_CONFIG.DX9_CONSTS, so it reads uniforms from
+ * blocks exactly like GX2_SHADER_MODE_UNIFORM_BLOCK.
+ */
+static bool shader_mode_uses_blocks(GX2ShaderMode mode) {
+  return mode == GX2_SHADER_MODE_UNIFORM_BLOCK || mode == GX2_SHADER_MODE_GEOMETRY_SHADER;
+}
+
 static bool is_private_fragment_uniform(const char *name) {
   return name && strcmp(name, "_gx2gl_frag_coord_height") == 0;
+}
+
+/* A uniform (or sampler) used by both stages is one active uniform in GL.
+ * gx2gl lists the vertex copy and hides the pixel copy, and writes through
+ * the vertex location go to both (see find_pixel_twin_location()). */
+static bool ps_uniform_shadowed(const GX2VertexShader *vs, const char *name) {
+  if (!vs || !name) return false;
+  for (uint32_t i = 0; i < vs->uniformVarCount; ++i)
+    if (vs->uniformVars[i].name && strcmp(vs->uniformVars[i].name, name) == 0) return true;
+  return false;
+}
+
+static bool ps_sampler_shadowed(const GX2VertexShader *vs, const char *name) {
+  if (!vs || !name) return false;
+  for (uint32_t i = 0; i < vs->samplerVarCount; ++i)
+    if (vs->samplerVars[i].name && strcmp(vs->samplerVars[i].name, name) == 0) return true;
+  return false;
 }
 
 static bool is_valid_shader(GLuint s) { return s > 0 && s < MAX_SHADERS && g_shaders[s].in_use; }
@@ -271,6 +341,8 @@ static GLint make_direct_uniform_location(bool pixel_stage, uint32_t offset);
 static bool location_is_sampler(GLint l);
 static bool location_is_pixel(GLint l);
 static bool location_is_direct(GLint l);
+static bool location_is_geometry_only(GLint l);
+static void free_program_geometry_state(GLProgram *prog);
 static bool stage_uses_virtual_uniform_block(const GLProgram *prog,
                                              bool pixel_stage);
 static void free_program_uniform_blocks(GLProgram *prog);
@@ -477,6 +549,23 @@ static uint32_t shader_var_element_count(uint32_t count) {
   return count > 0 ? count : 1u;
 }
 
+struct ResolvedUniformLocation {
+  GLint location;
+  GLint twin;
+  bool valid; /* false: not a uniform, the public location passes through */
+  bool is_bool;
+  uint8_t components; /* words per element of a scalar or vector type, else 0 */
+  uint32_t element;
+};
+
+static void invalidate_resolved_uniform_locations(GLProgram *prog) {
+  if (!prog) return;
+  free(prog->resolved_locations);
+  prog->resolved_locations = NULL;
+  prog->resolved_location_count = 0;
+  prog->resolved_locations_valid = false;
+}
+
 typedef struct {
   const char *name;
   GLint size;
@@ -521,9 +610,12 @@ static uint32_t get_active_uniform_count(GLProgram *prog) {
   if (ps) {
     count += ps->uniformVarCount + ps->samplerVarCount;
     for (uint32_t i = 0; i < ps->uniformVarCount; ++i)
-      if (is_private_fragment_uniform(ps->uniformVars[i].name)) --count;
+      if (is_private_fragment_uniform(ps->uniformVars[i].name) ||
+          ps_uniform_shadowed(vs, ps->uniformVars[i].name)) --count;
+    for (uint32_t i = 0; i < ps->samplerVarCount; ++i)
+      if (ps_sampler_shadowed(vs, ps->samplerVars[i].name)) --count;
   }
-  return count + prog->SourceUniformCount;
+  return count + prog->gs_only_count + prog->SourceUniformCount;
 }
 
 static GLsizei get_active_uniform_max_name_length(GLProgram *prog) {
@@ -552,6 +644,7 @@ static GLsizei get_active_uniform_max_name_length(GLProgram *prog) {
       if (length > max_length) max_length = length;
     }
     for (uint32_t i = 0; i < ps->samplerVarCount; ++i) {
+      if (ps_sampler_shadowed(vs, ps->samplerVars[i].name)) continue;
       GLsizei length = ps->samplerVars[i].name ? (GLsizei)strlen(ps->samplerVars[i].name) + 1 : 0;
       if (length > max_length) max_length = length;
     }
@@ -613,6 +706,14 @@ static GLint GetStageUniformBlockIndex(const GLProgram *prog, GLint stageIndex, 
   return -1;
 }
 
+/* CafeGLSL, like GX2, gives uniform offsets in 32-bit registers. Inside a
+ * uniform block gx2gl addresses bytes, so block members are scaled here.
+ * (Loose uniforms of pre-0.3 CafeGLSL, block < 0, keep their own units.)
+ */
+static uint32_t uniform_var_offset(const GX2UniformVar *var) {
+  return var->block >= 0 ? (uint32_t)var->offset * 4u : (uint32_t)var->offset;
+}
+
 static bool get_active_uniform_info(GLProgram *prog, GLuint index, ActiveUniformInfo *info) {
   GX2VertexShader *vs;
   GX2PixelShader *ps;
@@ -633,28 +734,50 @@ static bool get_active_uniform_info(GLProgram *prog, GLuint index, ActiveUniform
       info->size = (GLint)shader_var_element_count(vs->uniformVars[i].count);
       info->type = shader_var_type_to_gl_enum(vs->uniformVars[i].type);
       info->block_index = GetStageUniformBlockIndex(prog, vs->uniformVars[i].block, false);
-      info->offset = (GLint)vs->uniformVars[i].offset;
+      info->offset = (GLint)uniform_var_offset(&vs->uniformVars[i]);
       info->location = vs->uniformVars[i].block < 0
                            ? make_direct_uniform_location(false, (uint32_t)vs->uniformVars[i].offset)
                            : (GLint)(((uint32_t)vs->uniformVars[i].block << 16) |
-                                     ((uint32_t)vs->uniformVars[i].offset & 0xFFFFu));
+                                     (uniform_var_offset(&vs->uniformVars[i]) & 0xFFFFu));
       return info->type != 0;
     }
   }
   if (ps) {
     for (uint32_t i = 0; i < ps->uniformVarCount; ++i) {
-      if (is_private_fragment_uniform(ps->uniformVars[i].name)) continue;
+      if (is_private_fragment_uniform(ps->uniformVars[i].name) ||
+          ps_uniform_shadowed(vs, ps->uniformVars[i].name)) continue;
       if (cursor++ != index) continue;
       info->name = ps->uniformVars[i].name;
       info->size = (GLint)shader_var_element_count(ps->uniformVars[i].count);
       info->type = shader_var_type_to_gl_enum(ps->uniformVars[i].type);
       info->block_index = GetStageUniformBlockIndex(prog, ps->uniformVars[i].block, true);
-      info->offset = (GLint)ps->uniformVars[i].offset;
+      info->offset = (GLint)uniform_var_offset(&ps->uniformVars[i]);
       info->location = ps->uniformVars[i].block < 0
                            ? make_direct_uniform_location(true, (uint32_t)ps->uniformVars[i].offset)
                            : (GLint)(GL_LOCATION_STAGE_PIXEL |
                                      ((uint32_t)ps->uniformVars[i].block << 16) |
-                                     ((uint32_t)ps->uniformVars[i].offset & 0xFFFFu));
+                                     (uniform_var_offset(&ps->uniformVars[i]) & 0xFFFFu));
+      return info->type != 0;
+    }
+  }
+  if (prog->gs_only_count && prog->geometry_set.geometry) {
+    const GX2GeometryShader *gs = prog->geometry_set.geometry;
+    for (uint32_t i = 0; i < prog->gs_only_count; ++i, ++cursor) {
+      if (cursor != index) continue;
+      const uint32_t entry = prog->gs_only_entries[i];
+      const uint32_t var = entry & 0x7FFFFFFFu;
+      info->location = (GLint)(GL_LOCATION_GEOMETRY_ONLY | i);
+      if (entry & 0x80000000u) {
+        info->name = gs->samplerVars[var].name;
+        info->size = 1;
+        info->type = sampler_var_type_to_gl_enum(gs->samplerVars[var].type);
+        info->is_sampler = true;
+      } else {
+        info->name = gs->uniformVars[var].name;
+        info->size = (GLint)shader_var_element_count(gs->uniformVars[var].count);
+        info->type = shader_var_type_to_gl_enum(gs->uniformVars[var].type);
+        info->offset = (GLint)uniform_var_offset(&gs->uniformVars[var]);
+      }
       return info->type != 0;
     }
   }
@@ -670,8 +793,9 @@ static bool get_active_uniform_info(GLProgram *prog, GLuint index, ActiveUniform
     }
   }
   if (ps) {
-    for (uint32_t i = 0; i < ps->samplerVarCount; ++i, ++cursor) {
-      if (cursor != index) continue;
+    for (uint32_t i = 0; i < ps->samplerVarCount; ++i) {
+      if (ps_sampler_shadowed(vs, ps->samplerVars[i].name)) continue;
+      if (cursor++ != index) continue;
       info->name = ps->samplerVars[i].name;
       info->size = 1;
       info->type = sampler_var_type_to_gl_enum(ps->samplerVars[i].type);
@@ -708,23 +832,157 @@ static bool get_active_uniform_info(GLProgram *prog, GLuint index, ActiveUniform
   return false;
 }
 
-static GLint resolve_uniform_location(GLProgram *prog, GLint location) {
-  uint32_t count;
+/* The pixel shader's copy of a vertex uniform or sampler, or -1. */
+static GLint find_pixel_twin_location(GLProgram *prog, const char *name, bool sampler) {
+  GX2PixelShader *ps = prog && prog->group ? prog->group->pixelShader : NULL;
+  if (!ps || !name) return -1;
+  if (sampler) {
+    for (uint32_t i = 0; i < ps->samplerVarCount; ++i)
+      if (ps->samplerVars[i].name && strcmp(ps->samplerVars[i].name, name) == 0)
+        return make_sampler_location(true, (uint32_t)ps->samplerVars[i].location);
+    return -1;
+  }
+  for (uint32_t i = 0; i < ps->uniformVarCount; ++i) {
+    const GX2UniformVar *var = &ps->uniformVars[i];
+    if (!var->name || strcmp(var->name, name) != 0) continue;
+    return var->block < 0
+               ? make_direct_uniform_location(true, (uint32_t)var->offset)
+               : (GLint)(GL_LOCATION_STAGE_PIXEL | ((uint32_t)var->block << 16) |
+                         (uniform_var_offset(var) & 0xFFFFu));
+  }
+  return -1;
+}
+
+/*
+ * Public uniform locations: each active uniform gets a run of consecutive
+ * locations, one per array element (GL requires arr[i] == arr[0] + i).
+ * Locations above that range are internal locations and pass through.
+ */
+static GLint uniform_element_count(const ActiveUniformInfo *info) {
+  return info->size > 1 ? info->size : 1;
+}
+
+static bool build_resolved_uniform_locations(GLProgram *prog) {
+  uint32_t count = get_active_uniform_count(prog);
+  uint32_t used = 0, capacity = count + 8u;
+  ResolvedUniformLocation *table =
+      (ResolvedUniformLocation *)malloc(capacity * sizeof(*table));
   ActiveUniformInfo info;
 
+  if (!table) return false;
+  /* get_active_uniform_info() walks the stages up to the index each time;
+   * this runs once per link, not per glUniform* call. */
+  for (uint32_t i = 0; i < count; ++i) {
+    ResolvedUniformLocation entry = {0, -1, 0, false, false, 0};
+    GLint n = 1;
+
+    if (get_active_uniform_info(prog, i, &info)) {
+      n = uniform_element_count(&info);
+      entry.location = info.location;
+      entry.valid = true;
+      entry.is_bool = info.type == GL_BOOL || info.type == GL_BOOL_VEC2 ||
+                      info.type == GL_BOOL_VEC3 || info.type == GL_BOOL_VEC4;
+      switch (info.type) {
+        case GL_FLOAT: case GL_INT: case GL_UNSIGNED_INT: case GL_BOOL:
+          entry.components = 1; break;
+        case GL_FLOAT_VEC2: case GL_INT_VEC2: case GL_UNSIGNED_INT_VEC2: case GL_BOOL_VEC2:
+          entry.components = 2; break;
+        case GL_FLOAT_VEC3: case GL_INT_VEC3: case GL_UNSIGNED_INT_VEC3: case GL_BOOL_VEC3:
+          entry.components = 3; break;
+        case GL_FLOAT_VEC4: case GL_INT_VEC4: case GL_UNSIGNED_INT_VEC4: case GL_BOOL_VEC4:
+          entry.components = 4; break;
+        default: entry.components = 0; break;
+      }
+      if (n <= 1) entry.components = 0; /* not an array: nothing to split */
+      if (info.name && !location_is_pixel(info.location) &&
+          !location_is_geometry_only(info.location))
+        entry.twin = find_pixel_twin_location(prog, info.name, info.is_sampler);
+    }
+    for (GLint e = 0; e < n; ++e) {
+      if (used == capacity) {
+        uint32_t grown_capacity = capacity * 2u;
+        ResolvedUniformLocation *grown = (ResolvedUniformLocation *)realloc(
+            table, grown_capacity * sizeof(*table));
+        if (!grown) {
+          free(table);
+          return false;
+        }
+        table = grown;
+        capacity = grown_capacity;
+      }
+      entry.element = entry.valid ? (uint32_t)e : 0u;
+      table[used++] = entry;
+    }
+  }
+  free(prog->resolved_locations);
+  prog->resolved_locations = table;
+  prog->resolved_location_count = used;
+  prog->resolved_locations_valid = true;
+  return true;
+}
+
+/* CafeGLSL compiles GLSL 3.30 with native integers, where a true bool is
+ * ~0 (Mesa's UniformBooleanTrue): `!b` is a bitwise not, so a bool set to 1
+ * read as true both ways. GL takes any nonzero value as true. */
+static bool uniform_location_is_bool(GLProgram *prog, GLint location) {
+  if (!prog || location <= 0) return false;
+  if (!prog->resolved_locations_valid && !build_resolved_uniform_locations(prog))
+    return false;
+  if ((uint32_t)(location - 1) >= prog->resolved_location_count) return false;
+  const ResolvedUniformLocation *entry = &prog->resolved_locations[location - 1];
+  return entry->valid && entry->is_bool;
+}
+
+/* Words per element when the location is an element of a scalar or vector
+ * array, else 0. */
+static uint32_t uniform_location_array_components(GLProgram *prog, GLint location) {
+  if (!prog || location <= 0) return 0;
+  if (!prog->resolved_locations_valid && !build_resolved_uniform_locations(prog))
+    return 0;
+  if ((uint32_t)(location - 1) >= prog->resolved_location_count) return 0;
+  const ResolvedUniformLocation *entry = &prog->resolved_locations[location - 1];
+  return entry->valid ? entry->components : 0;
+}
+
+static GLint resolve_uniform_location(GLProgram *prog, GLint location, GLint *twin = NULL,
+                                      uint32_t *element = NULL) {
+  if (twin) *twin = -1;
+  if (element) *element = 0;
   if (!prog || location <= 0) {
     return location;
   }
 
-  count = get_active_uniform_count(prog);
-  if ((uint32_t)location > count) {
+  if (!prog->resolved_locations_valid && !build_resolved_uniform_locations(prog))
     return location;
-  }
+  if ((uint32_t)(location - 1) >= prog->resolved_location_count) return location;
 
-  if (!get_active_uniform_info(prog, (GLuint)(location - 1), &info)) {
-    return location;
-  }
-  return info.location;
+  const ResolvedUniformLocation *entry = &prog->resolved_locations[location - 1];
+  if (!entry->valid) return location;
+  if (element) *element = entry->element;
+  if (twin) *twin = entry->twin;
+  return entry->location;
+}
+
+/* Byte distance between array elements of the uniform at an internal
+ * location: every element starts on a vec4 register. */
+static bool get_uniform_var_by_location(GLProgram *prog, GLint location,
+                                        bool *pixel_stage,
+                                        GX2ShaderVarType *type,
+                                        uint32_t *block_index,
+                                        uint32_t *offset,
+                                        uint32_t *word_count,
+                                        uint32_t *element_count);
+static uint32_t shader_var_type_storage_word_count(GX2ShaderVarType type);
+
+static uint32_t uniform_element_stride_bytes(GLProgram *prog, GLint location) {
+  GX2ShaderVarType type;
+  uint32_t words;
+
+  if (!get_uniform_var_by_location(prog, location, NULL, &type, NULL, NULL,
+                                   NULL, NULL))
+    return 16u;
+  words = shader_var_type_storage_word_count(type);
+  return ((words + 3u) / 4u) * 16u;
 }
 
 static GLint get_sampler_uniform_binding(GLProgram *prog, GLint location) {
@@ -765,13 +1023,13 @@ static bool get_uniform_var_by_location(GLProgram *prog, GLint location,
       GLint candidate = vs->uniformVars[i].block < 0
                             ? make_direct_uniform_location(false, (uint32_t)vs->uniformVars[i].offset)
                             : (GLint)(((uint32_t)vs->uniformVars[i].block << 16) |
-                                      ((uint32_t)vs->uniformVars[i].offset & 0xFFFFu));
+                                      (uniform_var_offset(&vs->uniformVars[i]) & 0xFFFFu));
       if (candidate != location) continue;
       if (pixel_stage) *pixel_stage = false;
       if (type) *type = vs->uniformVars[i].type;
       if (element_count) *element_count = shader_var_element_count(vs->uniformVars[i].count);
       if (block_index) *block_index = vs->uniformVars[i].block >= 0 ? (uint32_t)vs->uniformVars[i].block : 0u;
-      if (offset) *offset = (uint32_t)vs->uniformVars[i].offset;
+      if (offset) *offset = uniform_var_offset(&vs->uniformVars[i]);
       if (word_count) {
         *word_count = shader_var_type_word_count(vs->uniformVars[i].type) *
                       shader_var_element_count(vs->uniformVars[i].count);
@@ -786,13 +1044,13 @@ static bool get_uniform_var_by_location(GLProgram *prog, GLint location,
                             ? make_direct_uniform_location(true, (uint32_t)ps->uniformVars[i].offset)
                             : (GLint)(GL_LOCATION_STAGE_PIXEL |
                                       ((uint32_t)ps->uniformVars[i].block << 16) |
-                                      ((uint32_t)ps->uniformVars[i].offset & 0xFFFFu));
+                                      (uniform_var_offset(&ps->uniformVars[i]) & 0xFFFFu));
       if (candidate != location) continue;
       if (pixel_stage) *pixel_stage = true;
       if (type) *type = ps->uniformVars[i].type;
       if (element_count) *element_count = shader_var_element_count(ps->uniformVars[i].count);
       if (block_index) *block_index = ps->uniformVars[i].block >= 0 ? (uint32_t)ps->uniformVars[i].block : 0u;
-      if (offset) *offset = (uint32_t)ps->uniformVars[i].offset;
+      if (offset) *offset = uniform_var_offset(&ps->uniformVars[i]);
       if (word_count) {
         *word_count = shader_var_type_word_count(ps->uniformVars[i].type) *
                       shader_var_element_count(ps->uniformVars[i].count);
@@ -804,7 +1062,7 @@ static bool get_uniform_var_by_location(GLProgram *prog, GLint location,
   return false;
 }
 
-static bool read_uniform_words(GLProgram *prog, GLint location, uint32_t *words,
+__attribute__((unused)) static bool read_uniform_words(GLProgram *prog, GLint location, uint32_t *words,
                                uint32_t max_words, uint32_t *actual_words,
                                GX2ShaderVarType *type) {
   bool pixel_stage = false;
@@ -1003,6 +1261,17 @@ static void free_program_uniform_value_shadows(GLProgram *prog) {
   prog->uniform_value_shadow_count = 0;
 }
 
+static void drop_program_uniform_value_shadow(GLProgram *prog, GLint location) {
+  if (!prog) return;
+  for (uint32_t i = 0; i < prog->uniform_value_shadow_count; ++i) {
+    if (prog->uniform_value_shadows[i].location == location) {
+      free(prog->uniform_value_shadows[i].words);
+      prog->uniform_value_shadows[i].words = NULL;
+      prog->uniform_value_shadows[i].word_count = 0;
+    }
+  }
+}
+
 static bool set_program_uniform_value_shadow(GLProgram *prog, GLint location,
                                              const uint32_t *words, uint32_t word_count) {
   ProgramUniformValueShadow *shadow = NULL;
@@ -1076,13 +1345,13 @@ static bool initialize_program_direct_uniform_shadows(GLProgram *prog, GX2Vertex
       size_bytes = shader_var_type_storage_word_count(vs->uniformVars[i].type) *
                    shader_var_element_count(vs->uniformVars[i].count) *
                    sizeof(uint32_t);
-      if (vs->mode == GX2_SHADER_MODE_UNIFORM_BLOCK &&
+      if (shader_mode_uses_blocks(vs->mode) &&
           shader_var_element_count(vs->uniformVars[i].count) > 1u &&
           (vs->uniformVars[i].type == GX2_SHADER_VAR_TYPE_FLOAT ||
            vs->uniformVars[i].type == GX2_SHADER_VAR_TYPE_FLOAT2 ||
            vs->uniformVars[i].type == GX2_SHADER_VAR_TYPE_FLOAT3))
         size_bytes = 16u * shader_var_element_count(vs->uniformVars[i].count);
-      end_offset = vs->mode == GX2_SHADER_MODE_UNIFORM_BLOCK
+      end_offset = shader_mode_uses_blocks(vs->mode)
                        ? (uint32_t)vs->uniformVars[i].offset + size_bytes
                        : (uint32_t)vs->uniformVars[i].offset *
                                  sizeof(uint32_t) +
@@ -1100,13 +1369,13 @@ static bool initialize_program_direct_uniform_shadows(GLProgram *prog, GX2Vertex
       size_bytes = shader_var_type_storage_word_count(ps->uniformVars[i].type) *
                    shader_var_element_count(ps->uniformVars[i].count) *
                    sizeof(uint32_t);
-      if (ps->mode == GX2_SHADER_MODE_UNIFORM_BLOCK &&
+      if (shader_mode_uses_blocks(ps->mode) &&
           shader_var_element_count(ps->uniformVars[i].count) > 1u &&
           (ps->uniformVars[i].type == GX2_SHADER_VAR_TYPE_FLOAT ||
            ps->uniformVars[i].type == GX2_SHADER_VAR_TYPE_FLOAT2 ||
            ps->uniformVars[i].type == GX2_SHADER_VAR_TYPE_FLOAT3))
         size_bytes = 16u * shader_var_element_count(ps->uniformVars[i].count);
-      end_offset = ps->mode == GX2_SHADER_MODE_UNIFORM_BLOCK
+      end_offset = shader_mode_uses_blocks(ps->mode)
                        ? (uint32_t)ps->uniformVars[i].offset + size_bytes
                        : (uint32_t)ps->uniformVars[i].offset *
                                  sizeof(uint32_t) +
@@ -1153,6 +1422,7 @@ static void clear_program_runtime_state(GLProgram *prog) {
   free_program_block_shadows(prog);
   free_program_direct_uniform_shadows(prog);
   free_program_uniform_value_shadows(prog);
+  invalidate_resolved_uniform_locations(prog);
   free_program_uniform_blocks(prog);
   free(prog->SourceUniformMembers);
   prog->SourceUniformMembers = NULL;
@@ -1165,17 +1435,16 @@ static void clear_program_runtime_state(GLProgram *prog) {
   } else if (prog->owns_group && prog->owned_group.fetchShaderProgram) {
     gl_mem_free(GL_MEM_TYPE_MEM2, prog->owned_group.fetchShaderProgram);
   }
-  if (prog->dynamic_fetch_shader_program) {
-    gl_mem_free(GL_MEM_TYPE_MEM2, prog->dynamic_fetch_shader_program);
+  for (ProgramFetchShaderEntry &entry : prog->fetch_shaders) {
+    if (entry.program) gl_mem_free(GL_MEM_TYPE_MEM2, entry.program);
   }
   release_compiled_shader(prog->linked_vertex_binary);
   release_compiled_shader(prog->linked_pixel_binary);
+  free_program_geometry_state(prog);
 
   memset(&prog->owned_group, 0, sizeof(prog->owned_group));
-  memset(&prog->dynamic_fetch_shader, 0, sizeof(prog->dynamic_fetch_shader));
-  prog->dynamic_fetch_shader_program = NULL;
-  prog->dynamic_fetch_shader_program_size = 0;
-  prog->dynamic_fetch_shader_attrib_count = 0;
+  memset(prog->fetch_shaders, 0, sizeof(prog->fetch_shaders));
+  prog->fetch_shader_clock = 0;
   prog->linked_vertex_binary = NULL;
   prog->linked_pixel_binary = NULL;
   prog->group = NULL;
@@ -1309,6 +1578,7 @@ static ProgramUniformBlock *append_program_uniform_block(GLProgram *prog, const 
   }
   block->vertex_block_index = -1;
   block->pixel_block_index = -1;
+  block->geometry_block_index = -1;
   block->binding_point = 0;
   block->implicit = implicit;
   ++prog->uniform_block_count;
@@ -1319,6 +1589,14 @@ static bool is_cafeglsl_implicit_uniform_block(const GX2UniformBlock *block) {
   if (!block) return false;
   return (!block->name || block->name[0] == '\0') &&
          block->offset == GX2GL_CAFEGLSL_VIRTUAL_UNIFORM_BLOCK_LOCATION;
+}
+
+/* CafeGLSL's block for loose uniforms: "__cafe_loose_uniforms" at binding 0 in
+ * 0.3, an unnamed block at slot 15 before that.
+ */
+static bool is_loose_uniform_block(const GX2UniformBlock *block) {
+  return is_cafeglsl_implicit_uniform_block(block) ||
+         (block && block->name && strcmp(block->name, "__cafe_loose_uniforms") == 0);
 }
 
 static void build_program_uniform_blocks(GLProgram *prog) {
@@ -1335,7 +1613,7 @@ static void build_program_uniform_blocks(GLProgram *prog) {
   if (vs) {
     for (uint32_t i = 0; i < vs->uniformBlockCount; ++i) {
       const GX2UniformBlock *shader_block = &vs->uniformBlocks[i];
-      bool implicit = is_cafeglsl_implicit_uniform_block(shader_block);
+      bool implicit = is_loose_uniform_block(shader_block);
       ProgramUniformBlock *block = implicit ? find_program_implicit_uniform_block(prog)
                                             : find_program_uniform_block(prog, shader_block->name);
       if (!block) block = append_program_uniform_block(prog, shader_block->name, implicit);
@@ -1351,7 +1629,7 @@ static void build_program_uniform_blocks(GLProgram *prog) {
   if (ps) {
     for (uint32_t i = 0; i < ps->uniformBlockCount; ++i) {
       const GX2UniformBlock *shader_block = &ps->uniformBlocks[i];
-      bool implicit = is_cafeglsl_implicit_uniform_block(shader_block);
+      bool implicit = is_loose_uniform_block(shader_block);
       ProgramUniformBlock *block = implicit ? find_program_implicit_uniform_block(prog)
                                             : find_program_uniform_block(prog, shader_block->name);
       if (!block) block = append_program_uniform_block(prog, shader_block->name, implicit);
@@ -1426,6 +1704,33 @@ static bool shader_var_type_to_reflection(GX2ShaderVarType type, GLenum *base_ty
   }
 }
 
+/* A matCxR vertex attribute takes C consecutive locations, one column
+ * (a vecR) each. */
+static bool matrix_attrib_columns(GX2ShaderVarType type, uint32_t *columns,
+                                  uint32_t *rows) {
+  switch (type) {
+  case GX2_SHADER_VAR_TYPE_FLOAT2X2: *columns = 2; *rows = 2; return true;
+  case GX2_SHADER_VAR_TYPE_FLOAT2X3: *columns = 2; *rows = 3; return true;
+  case GX2_SHADER_VAR_TYPE_FLOAT2X4: *columns = 2; *rows = 4; return true;
+  case GX2_SHADER_VAR_TYPE_FLOAT3X2: *columns = 3; *rows = 2; return true;
+  case GX2_SHADER_VAR_TYPE_FLOAT3X3: *columns = 3; *rows = 3; return true;
+  case GX2_SHADER_VAR_TYPE_FLOAT3X4: *columns = 3; *rows = 4; return true;
+  case GX2_SHADER_VAR_TYPE_FLOAT4X2: *columns = 4; *rows = 2; return true;
+  case GX2_SHADER_VAR_TYPE_FLOAT4X3: *columns = 4; *rows = 3; return true;
+  case GX2_SHADER_VAR_TYPE_FLOAT4X4: *columns = 4; *rows = 4; return true;
+  default: return false;
+  }
+}
+
+static bool attrib_locations_free(const GLProgram *prog, uint32_t location,
+                                  uint32_t count) {
+  if (location + count > GL33_MAX_VERTEX_ATTRIBS) return false;
+  for (uint32_t c = 0; c < count; ++c) {
+    if (prog->attrib_reflection[location + c].active) return false;
+  }
+  return true;
+}
+
 static bool build_program_attrib_reflection(GLProgram *prog, GX2VertexShader *vertex_shader) {
   if (!prog) return false;
 
@@ -1455,8 +1760,14 @@ static bool build_program_attrib_reflection(GLProgram *prog, GX2VertexShader *ve
 
       GLenum BaseType;
       uint32_t Components;
-      if (!shader_var_type_to_reflection(Attrib->type, &BaseType, &Components))
-        continue;
+      uint32_t Columns = 1;
+      if (!shader_var_type_to_reflection(Attrib->type, &BaseType, &Components)) {
+        /* Matrices were skipped altogether, so e.g. a per-instance mat4
+         * transform never reached the shader. */
+        if (!matrix_attrib_columns(Attrib->type, &Columns, &Components))
+          continue;
+        BaseType = GL_FLOAT;
+      }
 
       GLint ExplicitLocation = ExplicitLocations[i];
       GLint RequestedLocation = -1;
@@ -1479,21 +1790,25 @@ static bool build_program_attrib_reflection(GLProgram *prog, GX2VertexShader *ve
       } else {
         if (ExplicitLocation >= 0 || RequestedLocation >= 0) continue;
         Location = Attrib->location;
-        if (prog->attrib_reflection[Location].active) {
+        if (!attrib_locations_free(prog, Location, Columns)) {
           Location = 0;
           while (Location < GL33_MAX_VERTEX_ATTRIBS &&
-                 prog->attrib_reflection[Location].active) ++Location;
+                 !attrib_locations_free(prog, Location, Columns)) ++Location;
         }
       }
 
       if (Location >= GL33_MAX_VERTEX_ATTRIBS ||
-          prog->attrib_reflection[Location].active) return false;
-      ProgramAttribReflection *Reflection = &prog->attrib_reflection[Location];
-      Reflection->active = true;
-      Reflection->base_type = BaseType;
-      Reflection->component_count = Components;
-      Reflection->GX2Location = Attrib->location;
-      replace_owned_string(&Reflection->name, Attrib->name);
+          !attrib_locations_free(prog, Location, Columns)) return false;
+      for (uint32_t Column = 0; Column < Columns; ++Column) {
+        ProgramAttribReflection *Reflection =
+            &prog->attrib_reflection[Location + Column];
+        Reflection->active = true;
+        Reflection->base_type = BaseType;
+        Reflection->component_count = Components;
+        Reflection->GX2Location = Attrib->location + Column;
+        /* Only the first column answers glGetAttribLocation(). */
+        if (Column == 0) replace_owned_string(&Reflection->name, Attrib->name);
+      }
       Assigned[i] = true;
     }
   }
@@ -1863,6 +2178,7 @@ static bool initialize_program_from_group(GLProgram *prog, const WHBGfxShaderGro
     return false;
   }
   initialize_program_prelinked_stream_out(prog);
+  invalidate_resolved_uniform_locations(prog);
   prog->linked = true;
   prog->validated = false;
   return true;
@@ -1883,8 +2199,8 @@ static GX2ShaderMode choose_shader_mode(const GLProgram *prog) {
   if (vs && ps && vs->mode == ps->mode) {
     return vs->mode;
   }
-  if ((vs && vs->mode == GX2_SHADER_MODE_UNIFORM_BLOCK) ||
-      (ps && ps->mode == GX2_SHADER_MODE_UNIFORM_BLOCK)) {
+  if ((vs && shader_mode_uses_blocks(vs->mode)) ||
+      (ps && shader_mode_uses_blocks(ps->mode))) {
     return GX2_SHADER_MODE_UNIFORM_BLOCK;
   }
 
@@ -1899,9 +2215,16 @@ static GX2ShaderMode choose_shader_mode(const GLProgram *prog) {
   return has_uniform_blocks ? GX2_SHADER_MODE_UNIFORM_BLOCK : GX2_SHADER_MODE_UNIFORM_REGISTER;
 }
 
-static bool location_is_sampler(GLint l) { return (((uint32_t)l & GL_LOCATION_KIND_SAMPLER) != 0u); }
+static bool location_is_geometry_only(GLint l) {
+  return l != -1 && (((uint32_t)l & GL_LOCATION_GEOMETRY_ONLY) == GL_LOCATION_GEOMETRY_ONLY);
+}
+static bool location_is_sampler(GLint l) {
+  return (((uint32_t)l & GL_LOCATION_KIND_SAMPLER) != 0u) && !location_is_geometry_only(l);
+}
 static bool location_is_pixel(GLint l) { return (((uint32_t)l & GL_LOCATION_STAGE_PIXEL) != 0u); }
-static bool location_is_direct(GLint l) { return (((uint32_t)l & GL_LOCATION_KIND_DIRECT) != 0u); }
+static bool location_is_direct(GLint l) {
+  return (((uint32_t)l & GL_LOCATION_KIND_DIRECT) != 0u) && !location_is_geometry_only(l);
+}
 
 static bool stage_uses_virtual_uniform_block(const GLProgram *prog,
                                              bool pixel_stage) {
@@ -1912,8 +2235,8 @@ static bool stage_uses_virtual_uniform_block(const GLProgram *prog,
   vs = prog->group->vertexShader;
   ps = prog->group->pixelShader;
   return pixel_stage
-             ? ps && ps->mode == GX2_SHADER_MODE_UNIFORM_BLOCK
-             : vs && vs->mode == GX2_SHADER_MODE_UNIFORM_BLOCK;
+             ? ps && shader_mode_uses_blocks(ps->mode)
+             : vs && shader_mode_uses_blocks(vs->mode);
 }
 
 static bool write_uniform_storage_words(GLProgram *prog, GLint location,
@@ -1997,6 +2320,19 @@ static bool write_uniform_storage_words(GLProgram *prog, GLint location,
   return true;
 }
 
+/* write_uniform_storage_words' extra offset for array element `element`:
+ * bytes, except for register-backed direct uniforms where it is words. */
+static uint32_t uniform_element_extra(GLProgram *prog, GLint location,
+                                      uint32_t element) {
+  uint32_t bytes;
+  if (!element || location == -1) return 0;
+  bytes = element * uniform_element_stride_bytes(prog, location);
+  if (location_is_direct(location) &&
+      !stage_uses_virtual_uniform_block(prog, location_is_pixel(location)))
+    return bytes / sizeof(uint32_t);
+  return bytes;
+}
+
 static bool update_uniform_words(GLint location, const uint32_t *data,
                                  GLsizei count_words,
                                  uint32_t extra_offset_bytes) {
@@ -2010,11 +2346,53 @@ static bool update_uniform_words(GLint location, const uint32_t *data,
   }
 
   GLProgram *prog = &g_programs[prog_id];
-  location = resolve_uniform_location(prog, location);
+  GLint twin;
+  uint32_t element;
+  uint32_t bool_words[64];
+  /* glUniform1fv(location, 5, values) on "uniform float weight[5]": every
+   * element takes a whole register (16 bytes), so the values can't be
+   * copied as one run of words; write them element by element. Packed,
+   * weight[1] read weight[4] and the rest read 0 (LearnOpenGL bloom). */
+  {
+    uint32_t components = uniform_location_array_components(prog, location);
+    if (components && (uint32_t)count_words > components) {
+      bool ok = true;
+      GLint element_location = location;
+      for (GLsizei word = 0; word < count_words; word += (GLsizei)components) {
+        GLsizei n = count_words - word < (GLsizei)components ? count_words - word
+                                                            : (GLsizei)components;
+        if (!update_uniform_words(element_location++, data + word, n, extra_offset_bytes))
+          ok = false;
+      }
+      return ok;
+    }
+  }
+  if (uniform_location_is_bool(prog, location) &&
+      count_words <= (GLsizei)(sizeof(bool_words) / sizeof(bool_words[0]))) {
+    for (GLsizei i = 0; i < count_words; ++i)
+      bool_words[i] = (data[i] & 0x7fffffffu) ? 0xffffffffu : 0u;
+    data = bool_words;
+  }
+  location = resolve_uniform_location(prog, location, &twin, &element);
   if (location_is_sampler(location)) return false;
-  set_program_uniform_value_shadow(prog, location, data, (uint32_t)count_words);
+  if (element) {
+    /* An element past [0]: the per-location value shadow can't describe
+     * it, so drop the shadow and write the storage at the element. */
+    drop_program_uniform_value_shadow(prog, location);
+  } else {
+    set_program_uniform_value_shadow(prog, location, data, (uint32_t)count_words);
+  }
+  if (location_is_geometry_only(location)) {
+    /* Copied into the geometry shader's uniforms at every draw. */
+    return true;
+  }
+  if (twin != -1)
+    write_uniform_storage_words(prog, twin, data, count_words,
+                                extra_offset_bytes +
+                                    uniform_element_extra(prog, twin, element));
   return write_uniform_storage_words(prog, location, data, count_words,
-                                     extra_offset_bytes);
+                                     extra_offset_bytes +
+                                         uniform_element_extra(prog, location, element));
 }
 
 static bool update_uniform_matrix(GLint location, GLsizei count,
@@ -2038,7 +2416,9 @@ static bool update_uniform_matrix(GLint location, GLsizei count,
   }
 
   GLProgram *prog = &g_programs[prog_id];
-  location = resolve_uniform_location(prog, location);
+  GLint twin;
+  uint32_t element;
+  location = resolve_uniform_location(prog, location, &twin, &element);
   if (location_is_sampler(location)) return false;
 
   const uint32_t logical_words_per_matrix = columns * rows;
@@ -2075,9 +2455,17 @@ static bool update_uniform_matrix(GLint location, GLsizei count,
     }
   }
 
-  set_program_uniform_value_shadow(prog, location, logical, logical_word_count);
-  bool ok = write_uniform_storage_words(prog, location, storage,
-                                        (GLsizei)storage_word_count, 0);
+  if (element)
+    drop_program_uniform_value_shadow(prog, location);
+  else
+    set_program_uniform_value_shadow(prog, location, logical, logical_word_count);
+  bool ok = location_is_geometry_only(location) ||
+            write_uniform_storage_words(prog, location, storage,
+                                        (GLsizei)storage_word_count,
+                                        uniform_element_extra(prog, location, element));
+  if (twin != -1 && !location_is_geometry_only(location))
+    write_uniform_storage_words(prog, twin, storage, (GLsizei)storage_word_count,
+                                uniform_element_extra(prog, twin, element));
   if (logical != logical_stack) free(logical);
   if (storage != storage_stack) free(storage);
   return ok;
@@ -2094,8 +2482,19 @@ static bool update_sampler_bindings(GLint location, GLsizei count, const GLint *
   }
 
   GLProgram *prog = &g_programs[prog_id];
-  location = resolve_uniform_location(prog, location);
+  GLint twin;
+  uint32_t element;
+  location = resolve_uniform_location(prog, location, &twin, &element);
   if (!location_is_sampler(location)) return false;
+  location += (GLint)element;
+  if (twin != -1) twin += (GLint)element;
+  if (twin != -1 && location_is_sampler(twin)) {
+    uint32_t twin_base = (uint32_t)twin & 0xFFFFu;
+    for (GLsizei i = 0; i < count && twin_base + (uint32_t)i < MAX_PROGRAM_SAMPLERS; ++i) {
+      GLint slot = prog->pixel_sampler_units[twin_base + (uint32_t)i];
+      if (slot >= 0 && slot < MAX_PROGRAM_SAMPLERS) prog->pixel_sampler_bindings[slot] = values[i];
+    }
+  }
   GLint *sampler_units = location_is_pixel(location) ? prog->pixel_sampler_units : prog->vertex_sampler_units;
   GLint *sampler_bindings =
       location_is_pixel(location) ? prog->pixel_sampler_bindings : prog->vertex_sampler_bindings;
@@ -2161,10 +2560,12 @@ static uint32_t ComposeTextureComponentMap(uint32_t CompMap,
   return Result;
 }
 
+enum { GX2GL_STAGE_VERTEX = 0, GX2GL_STAGE_PIXEL = 1, GX2GL_STAGE_GEOMETRY = 2 };
+
 static void bind_stage_samplers(const GLint *sampler_units,
                                 const GLint *sampler_bindings,
                                 const GLenum *sampler_targets,
-                                bool pixel_stage) {
+                                int stage) {
   for (uint32_t location = 0; location < MAX_PROGRAM_SAMPLERS; ++location) {
     GLint shader_slot = sampler_units[location];
     GLint texture_unit;
@@ -2188,23 +2589,6 @@ static void bind_stage_samplers(const GLint *sampler_units,
     gl_framebuffer_sync_texture_for_sampling(tex_id);
 
     tex = gl_get_gx2_texture(tex_id);
-    if (pixel_stage && location == 0) {
-      static int Samples = 0;
-      if (Samples++ < 24) {
-        FILE *Trace = fopen("/vol/external01/gx2gl/texture_format_probe.txt", "a");
-        if (Trace) {
-          fprintf(Trace, "id=%u target=%x texture=%p gx2fmt=%x dim=%u size=%ux%u depth=%u image=%p sampler=%d\n",
-                  tex_id, (unsigned)sampler_targets[shader_slot], (void *)tex,
-                  tex ? (unsigned)tex->surface.format : 0u,
-                  tex ? (unsigned)tex->surface.dim : 0u,
-                  tex ? tex->surface.width : 0u,
-                  tex ? tex->surface.height : 0u,
-                  tex ? tex->surface.depth : 0u,
-                  tex ? tex->surface.image : NULL, shader_slot);
-          fclose(Trace);
-        }
-      }
-    }
     if (!tex) continue;
     BoundTexture = tex;
     if (gl_get_texture_swizzle(tex_id, Swizzle)) {
@@ -2220,14 +2604,28 @@ static void bind_stage_samplers(const GLint *sampler_units,
     sampler_id = g_gl_context->bound_sampler[texture_unit];
     sampler = gl_get_gx2_sampler(sampler_id ? sampler_id : tex_id, sampler_id != 0);
 
-    if (pixel_stage) {
+    if (stage == GX2GL_STAGE_PIXEL) {
       GX2SetPixelTexture(BoundTexture, location);
       if (sampler) GX2SetPixelSampler(sampler, location);
+    } else if (stage == GX2GL_STAGE_GEOMETRY) {
+      GX2SetGeometryTexture(BoundTexture, location);
+      if (sampler) GX2SetGeometrySampler(sampler, location);
     } else {
       GX2SetVertexTexture(BoundTexture, location);
       if (sampler) GX2SetVertexSampler(sampler, location);
     }
   }
+}
+
+/*
+ * The GPU reads a uniform block when it runs the draw, which is often
+ * after the CPU has changed the data for the next draw (glUniform*,
+ * glBufferData on a UBO). Bind a copy that stays as it is until the end of
+ * the frame instead.
+ */
+static void *frame_uniform_copy(void *data, uint32_t size) {
+  void *copy = gl_mem_frame_copy(data, size, 256);
+  return copy ? copy : data;
 }
 
 static bool bind_uniform_block_buffer(GLuint buffer_id, uint32_t offset, uint32_t available_size,
@@ -2243,6 +2641,7 @@ static bool bind_uniform_block_buffer(GLuint buffer_id, uint32_t offset, uint32_
   data = (uint8_t *)gl_buffer_get_uniform_block_data(buffer_id, offset, required_size);
   if (!data) return false;
 
+  data = (uint8_t *)frame_uniform_copy(data, required_size);
   GX2Invalidate(GX2_INVALIDATE_MODE_UNIFORM_BLOCK, data, required_size);
   if (pixel_stage) GX2SetPixelUniformBlock(slot, required_size, data);
   else GX2SetVertexUniformBlock(slot, required_size, data);
@@ -2260,8 +2659,11 @@ static void bind_program_uniform_blocks(GLProgram *prog) {
       binding = &g_gl_context->uniform_buffer_bindings[block->binding_point];
     }
 
+    /* A block's GX2 slot is its binding (GX2UniformBlock::offset); the table
+     * CafeGLSL returns is sorted by name, so its index is not the slot. */
     if (block->vertex_block_index >= 0) {
-      uint32_t gx2_location = (uint32_t)block->vertex_block_index;
+      uint32_t gx2_location =
+          prog->group->vertexShader->uniformBlocks[block->vertex_block_index].offset;
       if (binding && binding->buffer != 0) {
         GLsizeiptr total_size = gl_buffer_get_size(binding->buffer);
         uint32_t bind_offset = binding->whole_buffer ? 0u : (uint32_t)binding->offset;
@@ -2275,12 +2677,14 @@ static void bind_program_uniform_blocks(GLProgram *prog) {
       } else if (prog->vs_blocks && (uint32_t)block->vertex_block_index < prog->vs_block_count &&
                  prog->vs_blocks[block->vertex_block_index].buffer) {
         GX2SetVertexUniformBlock(gx2_location, prog->vs_blocks[block->vertex_block_index].size,
-                                 prog->vs_blocks[block->vertex_block_index].buffer);
+                                 frame_uniform_copy(prog->vs_blocks[block->vertex_block_index].buffer,
+                                                    prog->vs_blocks[block->vertex_block_index].size));
       }
     }
 
     if (block->pixel_block_index >= 0) {
-      uint32_t gx2_location = (uint32_t)block->pixel_block_index;
+      uint32_t gx2_location =
+          prog->group->pixelShader->uniformBlocks[block->pixel_block_index].offset;
       if (binding && binding->buffer != 0) {
         GLsizeiptr total_size = gl_buffer_get_size(binding->buffer);
         uint32_t bind_offset = binding->whole_buffer ? 0u : (uint32_t)binding->offset;
@@ -2294,7 +2698,8 @@ static void bind_program_uniform_blocks(GLProgram *prog) {
       } else if (prog->ps_blocks && (uint32_t)block->pixel_block_index < prog->ps_block_count &&
                  prog->ps_blocks[block->pixel_block_index].buffer) {
         GX2SetPixelUniformBlock(gx2_location, prog->ps_blocks[block->pixel_block_index].size,
-                                prog->ps_blocks[block->pixel_block_index].buffer);
+                                frame_uniform_copy(prog->ps_blocks[block->pixel_block_index].buffer,
+                                                   prog->ps_blocks[block->pixel_block_index].size));
       }
     }
   }
@@ -2309,7 +2714,8 @@ static void bind_program_uniform_blocks(GLProgram *prog) {
                   prog->vs_direct_uniform_shadow_size);
     GX2SetVertexUniformBlock(GX2GL_CAFEGLSL_VIRTUAL_UNIFORM_BLOCK_LOCATION,
                              prog->vs_direct_uniform_shadow_size,
-                             prog->vs_direct_uniform_shadow);
+                             frame_uniform_copy(prog->vs_direct_uniform_shadow,
+                                                prog->vs_direct_uniform_shadow_size));
   }
   if (stage_uses_virtual_uniform_block(prog, true) &&
       prog->ps_direct_uniform_shadow &&
@@ -2321,7 +2727,8 @@ static void bind_program_uniform_blocks(GLProgram *prog) {
                   prog->ps_direct_uniform_shadow_size);
     GX2SetPixelUniformBlock(GX2GL_CAFEGLSL_VIRTUAL_UNIFORM_BLOCK_LOCATION,
                             prog->ps_direct_uniform_shadow_size,
-                            prog->ps_direct_uniform_shadow);
+                            frame_uniform_copy(prog->ps_direct_uniform_shadow,
+                                               prog->ps_direct_uniform_shadow_size));
   }
 }
 
@@ -2500,32 +2907,62 @@ typedef struct {
   const uint8_t *data_ptr;
 } ProgramFetchBufferBinding;
 
-static bool ensure_dynamic_fetch_shader_storage(GLProgram *prog, uint32_t attrib_count) {
-  uint32_t required_size;
+/* Returns the fetch shader for this vertex layout, building it if needed. A
+ * built fetch shader is reused as is: rewriting one in place, as gx2gl did on
+ * every draw, races with the GPU still running an earlier draw that uses it.
+ */
+static const GX2FetchShader *get_program_fetch_shader(GLProgram *prog,
+                                                      const GX2AttribStream *streams,
+                                                      uint32_t attrib_count) {
+  ProgramFetchShaderEntry *slot = NULL;
+  const size_t streams_size = attrib_count * sizeof(GX2AttribStream);
 
-  if (!prog) return false;
-
-  required_size = GX2CalcFetchShaderSizeEx(attrib_count,
-                                           GX2_FETCH_SHADER_TESSELLATION_NONE,
-                                           GX2_TESSELLATION_MODE_DISCRETE);
-  if (required_size == 0) return false;
-
-  if (!prog->dynamic_fetch_shader_program || prog->dynamic_fetch_shader_program_size != required_size) {
-    if (prog->dynamic_fetch_shader_program) {
-      gl_mem_free(GL_MEM_TYPE_MEM2, prog->dynamic_fetch_shader_program);
-      prog->dynamic_fetch_shader_program = NULL;
+  ++prog->fetch_shader_clock;
+  for (ProgramFetchShaderEntry &entry : prog->fetch_shaders) {
+    if (entry.valid && entry.attrib_count == attrib_count &&
+        memcmp(entry.streams, streams, streams_size) == 0) {
+      entry.last_used = prog->fetch_shader_clock;
+      return &entry.shader;
     }
-    prog->dynamic_fetch_shader_program =
-        gl_mem_alloc(GL_MEM_TYPE_MEM2, required_size, GX2_SHADER_PROGRAM_ALIGNMENT);
-    if (!prog->dynamic_fetch_shader_program) {
-      prog->dynamic_fetch_shader_program_size = 0;
-      return false;
-    }
-    prog->dynamic_fetch_shader_program_size = required_size;
   }
 
-  prog->dynamic_fetch_shader_attrib_count = attrib_count;
-  return true;
+  for (ProgramFetchShaderEntry &entry : prog->fetch_shaders) {
+    if (!entry.valid) {
+      slot = &entry;
+      break;
+    }
+    if (!slot || entry.last_used < slot->last_used) slot = &entry;
+  }
+  if (slot->valid) {
+    /* Evicting a layout an in-flight draw may still read. Rare: it takes more
+     * than GX2GL_FETCH_SHADER_CACHE_SIZE layouts with one program. */
+    GX2DrawDone();
+  }
+
+  const uint32_t required_size = GX2CalcFetchShaderSizeEx(
+      attrib_count, GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
+  if (required_size == 0) return NULL;
+  if (!slot->program || slot->program_size < required_size) {
+    if (slot->program) gl_mem_free(GL_MEM_TYPE_MEM2, slot->program);
+    slot->program = gl_mem_alloc(GL_MEM_TYPE_MEM2, required_size, GX2_SHADER_PROGRAM_ALIGNMENT);
+    slot->program_size = slot->program ? required_size : 0;
+    if (!slot->program) {
+      slot->valid = false;
+      return NULL;
+    }
+  }
+
+  memset(slot->program, 0, slot->program_size);
+  GX2InitFetchShaderEx(&slot->shader, (uint8_t *)slot->program, attrib_count,
+                       const_cast<GX2AttribStream *>(streams),
+                       GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
+  DCFlushRange(slot->program, slot->program_size);
+  GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, slot->program, slot->program_size);
+  memcpy(slot->streams, streams, streams_size);
+  slot->attrib_count = attrib_count;
+  slot->valid = true;
+  slot->last_used = prog->fetch_shader_clock;
+  return &slot->shader;
 }
 
 void gl_bind_program_fetch_shader(void) {
@@ -2634,28 +3071,18 @@ void gl_bind_program_fetch_shader(void) {
     ++attrib_count;
   }
 
-  if (!ensure_dynamic_fetch_shader_storage(prog, attrib_count)) {
+  const GX2FetchShader *fetch_shader = get_program_fetch_shader(prog, streams, attrib_count);
+  if (!fetch_shader) {
     WiiU_Log("gx2gl: failed to allocate dynamic fetch shader storage for program %u.", prog_id);
     return;
   }
-
-  memset(prog->dynamic_fetch_shader_program, 0, prog->dynamic_fetch_shader_program_size);
-  GX2InitFetchShaderEx(&prog->dynamic_fetch_shader,
-                       (uint8_t *)prog->dynamic_fetch_shader_program,
-                       attrib_count,
-                       streams,
-                       GX2_FETCH_SHADER_TESSELLATION_NONE,
-                       GX2_TESSELLATION_MODE_DISCRETE);
-  DCFlushRange(prog->dynamic_fetch_shader_program, prog->dynamic_fetch_shader_program_size);
-  GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER,
-                prog->dynamic_fetch_shader_program,
-                prog->dynamic_fetch_shader_program_size);
-  GX2SetFetchShader(&prog->dynamic_fetch_shader);
+  GX2SetFetchShader(const_cast<GX2FetchShader *>(fetch_shader));
 
   for (uint32_t i = 0; i < buffer_count; ++i) {
     if (!buffers[i].in_use) continue;
-    DCFlushRange((void *)buffers[i].data_ptr, buffers[i].size);
-    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER,
+    /* Buffer writes flush the CPU cache themselves (sync_raw_range());
+     * flushing whole buffers at every draw cost milliseconds. */
+    GX2Invalidate(GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER,
                   (void *)buffers[i].data_ptr,
                   buffers[i].size);
     GX2SetAttribBuffer(buffers[i].gx2_index,
@@ -2701,6 +3128,405 @@ static char *concatenate_shader_source(GLsizei count, const GLchar *const *strin
   return combined;
 }
 
+/* ---- Geometry shaders ------------------------------------------------------
+ *
+ * A program with a geometry shader is compiled at link time: CafeGLSL needs all
+ * three stages together, because the vertex shader has to write the GS input
+ * ring in the layout the geometry shader reads. The vertex and pixel shaders of
+ * that set go through the normal uniform, sampler and attribute paths. The
+ * geometry shader's own uniforms are mirrored by name from them, or, for names
+ * only the geometry shader uses, from geometry-only locations.
+ */
+
+static void *g_gs_input_ring = NULL;
+static uint32_t g_gs_input_ring_size = 0;
+static void *g_gs_output_ring = NULL;
+static uint32_t g_gs_output_ring_size = 0;
+
+static void free_geometry_rings(void) {
+  if (g_gs_input_ring) gl_mem_free(GL_MEM_TYPE_MEM2, g_gs_input_ring);
+  if (g_gs_output_ring) gl_mem_free(GL_MEM_TYPE_MEM2, g_gs_output_ring);
+  g_gs_input_ring = g_gs_output_ring = NULL;
+  g_gs_input_ring_size = g_gs_output_ring_size = 0;
+}
+
+static bool grow_geometry_ring(void **ring, uint32_t *ring_size, uint32_t size) {
+  if (size <= *ring_size) return true;
+  void *grown = gl_mem_alloc(GL_MEM_TYPE_MEM2, size, 256);
+  if (!grown) return false;
+  if (*ring) {
+    GX2DrawDone(); /* earlier draws may still use the old ring */
+    gl_mem_free(GL_MEM_TYPE_MEM2, *ring);
+  }
+  *ring = grown;
+  *ring_size = size;
+  return true;
+}
+
+static void free_program_geometry_state(GLProgram *prog) {
+  if (!prog) return;
+  gx2gl_cafeglsl_free_geometry_set(&prog->geometry_set);
+  if (prog->gs_virtual_shadow) gl_mem_free(GL_MEM_TYPE_MEM2, prog->gs_virtual_shadow);
+  free(prog->gs_uniform_sources);
+  free(prog->gs_sampler_sources);
+  free(prog->gs_sampler_targets);
+  free(prog->gs_only_entries);
+  prog->gs_virtual_shadow = NULL;
+  prog->gs_virtual_shadow_size = 0;
+  prog->gs_virtual_slot = 0;
+  prog->gs_uniform_sources = NULL;
+  prog->gs_sampler_sources = NULL;
+  prog->gs_sampler_targets = NULL;
+  prog->gs_only_entries = NULL;
+  prog->gs_only_count = 0;
+  invalidate_resolved_uniform_locations(prog);
+}
+
+
+/* The location of a vertex or pixel uniform (or sampler) with this name. */
+static GLint find_stage_uniform_location(GLProgram *prog, const char *name, bool sampler) {
+  const uint32_t count = get_active_uniform_count(prog);
+  for (uint32_t i = 0; i < count; ++i) {
+    ActiveUniformInfo info;
+    if (!get_active_uniform_info(prog, i, &info) || !info.name || info.is_sampler != sampler)
+      continue;
+    if (strcmp(info.name, name) != 0 || location_is_geometry_only(info.location)) continue;
+    return info.location;
+  }
+  return -1;
+}
+
+static GLint add_geometry_only_entry(GLProgram *prog, uint32_t entry) {
+  uint32_t *grown = (uint32_t *)realloc(prog->gs_only_entries,
+                                        (prog->gs_only_count + 1u) * sizeof(uint32_t));
+  if (!grown) return -1;
+  prog->gs_only_entries = grown;
+  grown[prog->gs_only_count] = entry;
+  invalidate_resolved_uniform_locations(prog);
+  return (GLint)(GL_LOCATION_GEOMETRY_ONLY | prog->gs_only_count++);
+}
+
+static bool build_program_geometry_state(GLProgram *prog, const char *geometry_source) {
+  const GX2GeometryShader *gs = prog->geometry_set.geometry;
+  int32_t loose_block = -1;
+
+  for (uint32_t i = 0; i < gs->uniformBlockCount; ++i) {
+    const GX2UniformBlock *shader_block = &gs->uniformBlocks[i];
+    if (is_loose_uniform_block(shader_block)) {
+      loose_block = (int32_t)i;
+      prog->gs_virtual_slot = shader_block->offset;
+      prog->gs_virtual_shadow_size = (shader_block->size + 15u) & ~15u;
+      continue;
+    }
+    ProgramUniformBlock *block = find_program_uniform_block(prog, shader_block->name);
+    if (!block) block = append_program_uniform_block(prog, shader_block->name, false);
+    if (!block) return false;
+    block->geometry_block_index = (int32_t)i;
+    block->geometry_size = shader_block->size;
+  }
+
+  if (gs->uniformVarCount) {
+    prog->gs_uniform_sources = (GLint *)malloc(gs->uniformVarCount * sizeof(GLint));
+    if (!prog->gs_uniform_sources) return false;
+  }
+  for (uint32_t i = 0; i < gs->uniformVarCount; ++i) {
+    const GX2UniformVar *var = &gs->uniformVars[i];
+    GLint source = -1;
+    /* Members of the application's blocks come from the bound buffer. */
+    if (var->block < 0 || var->block == loose_block) {
+      source = find_stage_uniform_location(prog, var->name, false);
+      if (source == -1) source = add_geometry_only_entry(prog, i);
+      if (source == -1) return false;
+    }
+    prog->gs_uniform_sources[i] = source;
+  }
+
+  if (gs->samplerVarCount) {
+    prog->gs_sampler_sources = (GLint *)malloc(gs->samplerVarCount * sizeof(GLint));
+    prog->gs_sampler_targets = (GLenum *)malloc(gs->samplerVarCount * sizeof(GLenum));
+    if (!prog->gs_sampler_sources || !prog->gs_sampler_targets) return false;
+  }
+  for (uint32_t i = 0; i < gs->samplerVarCount; ++i) {
+    const GX2SamplerVar *var = &gs->samplerVars[i];
+    GLint source = find_stage_uniform_location(prog, var->name, true);
+    if (source == -1) source = add_geometry_only_entry(prog, 0x80000000u | i);
+    if (source == -1) return false;
+    prog->gs_sampler_sources[i] = source;
+    prog->gs_sampler_targets[i] = sampler_var_type_to_texture_target(
+        ResolveSamplerType(var->type, geometry_source, var->name));
+  }
+
+  if (prog->gs_virtual_shadow_size) {
+    prog->gs_virtual_shadow =
+        (uint8_t *)gl_mem_alloc(GL_MEM_TYPE_MEM2, prog->gs_virtual_shadow_size, 256);
+    if (!prog->gs_virtual_shadow) return false;
+    memset(prog->gs_virtual_shadow, 0, prog->gs_virtual_shadow_size);
+    DCFlushRange(prog->gs_virtual_shadow, prog->gs_virtual_shadow_size);
+  }
+  return true;
+}
+
+static const ProgramUniformValueShadow *find_uniform_value_shadow(const GLProgram *prog,
+                                                                  GLint location) {
+  for (uint32_t i = 0; i < prog->uniform_value_shadow_count; ++i) {
+    if (prog->uniform_value_shadows[i].location == location &&
+        prog->uniform_value_shadows[i].words)
+      return &prog->uniform_value_shadows[i];
+  }
+  return NULL;
+}
+
+static uint32_t shader_var_matrix_columns(GX2ShaderVarType type) {
+  switch (type) {
+  case GX2_SHADER_VAR_TYPE_FLOAT2X2:
+  case GX2_SHADER_VAR_TYPE_FLOAT2X3:
+  case GX2_SHADER_VAR_TYPE_FLOAT2X4:
+    return 2;
+  case GX2_SHADER_VAR_TYPE_FLOAT3X2:
+  case GX2_SHADER_VAR_TYPE_FLOAT3X3:
+  case GX2_SHADER_VAR_TYPE_FLOAT3X4:
+    return 3;
+  case GX2_SHADER_VAR_TYPE_FLOAT4X2:
+  case GX2_SHADER_VAR_TYPE_FLOAT4X3:
+  case GX2_SHADER_VAR_TYPE_FLOAT4X4:
+    return 4;
+  default:
+    return 0;
+  }
+}
+
+/* Lays the values glUniform* stored out the way a std140 block holds them:
+ * array elements and matrix columns each start on 16 bytes.
+ */
+static bool write_geometry_uniform(uint8_t *shadow, uint32_t shadow_size,
+                                   const GX2UniformVar *var,
+                                   const uint32_t *words, uint32_t word_count) {
+  bool changed = false;
+  const uint32_t elements = shader_var_element_count(var->count);
+  const uint32_t columns = shader_var_matrix_columns(var->type);
+  const uint32_t element_words = shader_var_type_word_count(var->type);
+  const uint32_t rows = columns ? element_words / columns : element_words;
+  const uint32_t vectors = columns ? columns : 1u;
+  const bool padded = columns || elements > 1u;
+  uint32_t source = 0;
+
+  if (!element_words) return false;
+  for (uint32_t element = 0; element < elements; ++element) {
+    for (uint32_t vector = 0; vector < vectors; ++vector) {
+      const uint32_t base = uniform_var_offset(var) +
+                            (padded ? (element * vectors + vector) * 16u
+                                    : element * element_words * 4u);
+      for (uint32_t row = 0; row < rows; ++row, ++source) {
+        if (source >= word_count) return changed;
+        const uint32_t offset = base + row * 4u;
+        if (offset + 4u > shadow_size) return changed;
+        const uint32_t swapped = CPU_TO_GPU_32(words[source]);
+        /* Only touch memory that changes: an earlier draw may still read it. */
+        if (memcmp(shadow + offset, &swapped, sizeof(swapped)) != 0) {
+          memcpy(shadow + offset, &swapped, sizeof(swapped));
+          changed = true;
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+static void bind_program_geometry_stage(GLProgram *prog) {
+  const GX2GeometryShader *gs = prog->geometry_set.geometry;
+  const GX2VertexShader *vs = prog->geometry_set.vertex;
+
+  if (!grow_geometry_ring(&g_gs_input_ring, &g_gs_input_ring_size,
+                          GX2CalcGeometryShaderInputRingBufferSize(vs->ringItemsize)) ||
+      !grow_geometry_ring(&g_gs_output_ring, &g_gs_output_ring_size,
+                          GX2CalcGeometryShaderOutputRingBufferSize(gs->ringItemSize))) {
+    OSReport("[gx2gl] out of memory for the geometry shader rings\n");
+    return;
+  }
+  GX2SetGeometryShaderInputRingBuffer(g_gs_input_ring, g_gs_input_ring_size);
+  GX2SetGeometryShaderOutputRingBuffer(g_gs_output_ring, g_gs_output_ring_size);
+  GX2SetGeometryShader(gs);
+
+  for (uint32_t i = 0; i < prog->uniform_block_count; ++i) {
+    const ProgramUniformBlock *block = &prog->uniform_blocks[i];
+    if (block->implicit || block->geometry_block_index < 0 ||
+        block->binding_point >= GL33_MAX_UNIFORM_BUFFER_BINDINGS)
+      continue;
+    const gl_uniform_buffer_binding_t *binding =
+        &g_gl_context->uniform_buffer_bindings[block->binding_point];
+    if (!binding->buffer) continue;
+    GLsizeiptr total_size = gl_buffer_get_size(binding->buffer);
+    uint32_t offset = binding->whole_buffer ? 0u : (uint32_t)binding->offset;
+    uint32_t available = total_size > (GLsizeiptr)offset
+                             ? (binding->whole_buffer ? (uint32_t)(total_size - (GLsizeiptr)offset)
+                                                      : (uint32_t)binding->size)
+                             : 0u;
+    if (block->geometry_size > available) continue;
+    void *data = gl_buffer_get_uniform_block_data(binding->buffer, offset, block->geometry_size);
+    if (!data) continue;
+    data = frame_uniform_copy(data, block->geometry_size);
+    GX2Invalidate(GX2_INVALIDATE_MODE_UNIFORM_BLOCK, data, block->geometry_size);
+    GX2SetGeometryUniformBlock(gs->uniformBlocks[block->geometry_block_index].offset,
+                               block->geometry_size, data);
+  }
+
+  if (prog->gs_virtual_shadow) {
+    bool changed = false;
+    for (uint32_t i = 0; i < gs->uniformVarCount; ++i) {
+      const GLint source = prog->gs_uniform_sources[i];
+      if (source == -1) continue;
+      const ProgramUniformValueShadow *value = find_uniform_value_shadow(prog, source);
+      if (value)
+        changed |= write_geometry_uniform(prog->gs_virtual_shadow,
+                                          prog->gs_virtual_shadow_size, &gs->uniformVars[i],
+                                          value->words, value->word_count);
+    }
+    if (changed) {
+      DCFlushRange(prog->gs_virtual_shadow, prog->gs_virtual_shadow_size);
+      GX2Invalidate(GX2_INVALIDATE_MODE_UNIFORM_BLOCK, prog->gs_virtual_shadow,
+                    prog->gs_virtual_shadow_size);
+    }
+    GX2SetGeometryUniformBlock(prog->gs_virtual_slot, prog->gs_virtual_shadow_size,
+                               frame_uniform_copy(prog->gs_virtual_shadow,
+                                                  prog->gs_virtual_shadow_size));
+  }
+}
+
+static void bind_program_geometry_samplers(GLProgram *prog) {
+  const GX2GeometryShader *gs = prog->geometry_set.geometry;
+  GLint units[MAX_PROGRAM_SAMPLERS];
+  GLint bindings[MAX_PROGRAM_SAMPLERS];
+  GLenum targets[MAX_PROGRAM_SAMPLERS];
+
+  memset(units, -1, sizeof(units));
+  for (uint32_t i = 0; i < gs->samplerVarCount && i < MAX_PROGRAM_SAMPLERS; ++i) {
+    const uint32_t location = gs->samplerVars[i].location;
+    const GLint source = prog->gs_sampler_sources[i];
+    GLint unit = 0;
+    if (location_is_sampler(source)) {
+      unit = get_sampler_uniform_binding(prog, source);
+    } else if (const ProgramUniformValueShadow *value = find_uniform_value_shadow(prog, source)) {
+      unit = (GLint)value->words[0];
+    }
+    if (location < MAX_PROGRAM_SAMPLERS) units[location] = (GLint)i;
+    bindings[i] = unit;
+    targets[i] = prog->gs_sampler_targets[i];
+  }
+  bind_stage_samplers(units, bindings, targets, GX2GL_STAGE_GEOMETRY);
+}
+
+/* Trial-compiles a geometry shader between stand-in stages so glCompileShader
+ * reports its errors. The real set is compiled when the program links.
+ */
+static bool check_geometry_shader_source(const char *prepared_source, char *log, int log_size) {
+  static const char kStandInVertex[] =
+      "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n";
+  static const char kStandInPixel[] =
+      "#version 330 core\nout vec4 gx2gl_color;\nvoid main() { gx2gl_color = vec4(0.0); }\n";
+  gx2gl_cafeglsl_geometry_set_t set;
+  if (!gx2gl_cafeglsl_compile_geometry_set(kStandInVertex, prepared_source, kStandInPixel,
+                                           &set, log, log_size, GX2GL_CAFEGLSL_FLAG_NONE))
+    return false;
+  gx2gl_cafeglsl_free_geometry_set(&set);
+  return true;
+}
+
+static void apply_uniform_initializers(GLuint program, const char *source);
+
+static void link_program_with_geometry_shader(GLProgram *prog) {
+  GLShader *shaders[3] = {&g_shaders[prog->attached_vertex_shader],
+                          &g_shaders[prog->attached_geometry_shader],
+                          &g_shaders[prog->attached_pixel_shader]};
+  static const GLenum kTypes[3] = {GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER};
+  char *sources[3] = {NULL, NULL, NULL};
+  char log[GX2GL_INFO_LOG_CAPACITY];
+  gx2gl_cafeglsl_geometry_set_t set;
+
+  log[0] = '\0';
+  for (GLShader *shader : shaders) {
+    if (!shader->compile_succeeded || !shader->source) {
+      replace_owned_string(&prog->info_log,
+                           "All attached shaders must compile successfully before linking.");
+      clear_program_runtime_state(prog);
+      return;
+    }
+  }
+  if (prog->tf_pending_count) {
+    replace_owned_string(&prog->info_log,
+                         "Transform feedback with a geometry shader is not supported by gx2gl yet.");
+    clear_program_runtime_state(prog);
+    return;
+  }
+
+  bool ok = true;
+  for (int i = 0; i < 3 && ok; ++i) {
+    sources[i] = gx2gl_prepare_shader_source_for_cafeglsl_ex(shaders[i]->source, kTypes[i],
+                                                             log, (int)sizeof(log));
+    ok = sources[i] != NULL;
+  }
+  ok = ok && gx2gl_cafeglsl_compile_geometry_set(sources[0], sources[1], sources[2], &set,
+                                                 log, (int)sizeof(log),
+                                                 GX2GL_CAFEGLSL_FLAG_NONE);
+  for (char *source : sources) free(source);
+  if (!ok) {
+    replace_owned_string(&prog->info_log,
+                         log[0] ? log : "CafeGLSL failed to compile the geometry shader program.");
+    clear_program_runtime_state(prog);
+    return;
+  }
+
+  invalidate_shader_program_memory(set.vertex->program, set.vertex->size);
+  invalidate_shader_program_memory(set.geometry->program, set.geometry->size);
+  invalidate_shader_program_memory(set.geometry->vertexProgram, set.geometry->vertexProgramSize);
+  invalidate_shader_program_memory(set.pixel->program, set.pixel->size);
+
+  memset(&prog->owned_group, 0, sizeof(prog->owned_group));
+  prog->owned_group.vertexShader = set.vertex;
+  prog->owned_group.pixelShader = set.pixel;
+  if (!initialize_program_from_group(prog, &prog->owned_group, true, false)) {
+    gx2gl_cafeglsl_free_geometry_set(&set);
+    replace_owned_string(&prog->info_log,
+                         "Failed to build the GX2 shader group or fetch shader for this program.");
+    clear_program_runtime_state(prog);
+    return;
+  }
+
+  prog->geometry_set = set;
+  if (!build_program_geometry_state(prog, shaders[1]->source)) {
+    replace_owned_string(&prog->info_log,
+                         "Out of memory setting up the geometry shader for this program.");
+    clear_program_runtime_state(prog);
+    return;
+  }
+  replace_owned_string(&prog->info_log, "");
+  /* Not implemented: layered rendering (see docs/gl_layer.md). The program
+   * links and draws, but every primitive lands in layer 0. Say so in the
+   * info log, and once on stdout, instead of drawing wrong silently. */
+  if (strstr(shaders[1]->source, "gl_Layer") || strstr(shaders[1]->source, "gl_ViewportIndex")) {
+    static bool warned = false;
+    replace_owned_string(&prog->info_log,
+                         "Warning: gx2gl ignores gl_Layer and gl_ViewportIndex; every primitive "
+                         "is drawn to layer 0 (see docs/gl_layer.md).");
+    if (!warned) {
+      printf("gx2gl: a geometry shader writes gl_Layer, which isn't implemented; "
+             "everything goes to layer 0 (docs/gl_layer.md)\n");
+      warned = true;
+    }
+  }
+  apply_uniform_initializers(GLuint(prog - g_programs), shaders[0]->source);
+  apply_uniform_initializers(GLuint(prog - g_programs), shaders[1]->source);
+  apply_uniform_initializers(GLuint(prog - g_programs), shaders[2]->source);
+}
+
+GLboolean gl_bound_program_has_geometry_shader(void) {
+  if (!g_gl_context) return GL_FALSE;
+  const GLuint prog_id = g_gl_context->bound_program;
+  return is_valid_program(prog_id) && g_programs[prog_id].linked &&
+                 g_programs[prog_id].geometry_set.geometry
+             ? GL_TRUE
+             : GL_FALSE;
+}
+
 void gl_shader_init(void) {
   memset(g_shaders, 0, sizeof(g_shaders));
   memset(g_programs, 0, sizeof(g_programs));
@@ -2723,6 +3549,7 @@ void gl_shader_shutdown(void) {
   memset(g_shaders, 0, sizeof(g_shaders));
   g_shader_mode_valid = false;
   g_shader_mode = GX2_SHADER_MODE_UNIFORM_REGISTER;
+  free_geometry_rings();
   gx2gl_cafeglsl_shutdown();
 }
 GLuint _gl_CreateShader(GLenum type) {
@@ -2845,9 +3672,9 @@ void _gl_CompileShader(GLuint s) {
                                        new_binary->pixel_shader->size);
     }
   } else {
-    snprintf(info_log_buffer, sizeof(info_log_buffer),
-             "Geometry shaders are not supported by gx2gl yet.");
-    shader->compile_succeeded = false;
+    shader->compile_succeeded =
+        check_geometry_shader_source(prepared_source, info_log_buffer,
+                                     (int)sizeof(info_log_buffer));
   }
 
   if (shader->compile_succeeded) {
@@ -2944,6 +3771,111 @@ void _gl_DetachShader(GLuint p, GLuint s) {
 
   maybe_destroy_shader(s);
 }
+/* GLSL uniform initializers ("uniform float weight[5] = float[](...)"):
+ * the linker sets them, and CafeGLSL hands back no values, so read the
+ * literals from the source. Only scalar and vector types whose initializer
+ * is made of plain literals; LearnOpenGL's bloom blur kept weight[] at 0. */
+static void apply_uniform_initializers(GLuint program, const char *source) {
+  if (!source || !g_gl_context) return;
+  size_t length = strlen(source);
+  char *text = (char *)malloc(length + 1);
+  if (!text) return;
+  /* Blank out comments. */
+  for (size_t i = 0; i <= length; ++i) {
+    if (source[i] == '/' && source[i + 1] == '/') {
+      while (i < length && source[i] != '\n') text[i++] = ' ';
+      text[i] = source[i];
+    } else if (source[i] == '/' && source[i + 1] == '*') {
+      while (i < length && !(source[i] == '*' && source[i + 1] == '/')) text[i++] = ' ';
+      if (i < length) { text[i++] = ' '; text[i] = ' '; }
+    } else {
+      text[i] = source[i];
+    }
+  }
+
+  GLuint saved_program = g_gl_context->bound_program;
+  g_gl_context->bound_program = program;
+  for (char *at = strstr(text, "uniform"); at; at = strstr(at + 7, "uniform")) {
+    if (at != text && (isalnum((unsigned char)at[-1]) || at[-1] == '_')) continue;
+    if (isalnum((unsigned char)at[7]) || at[7] == '_') continue;
+    char *end = strchr(at, ';');
+    char *equals = strchr(at, '=');
+    if (!end || !equals || equals > end) continue;
+
+    char type[16] = {0}, name[96] = {0};
+    if (sscanf(at + 7, " %15[A-Za-z0-9_] %95[A-Za-z0-9_]", type, name) != 2) continue;
+    if (!strcmp(type, "highp") || !strcmp(type, "mediump") || !strcmp(type, "lowp")) {
+      if (sscanf(at + 7, " %*s %15[A-Za-z0-9_] %95[A-Za-z0-9_]", type, name) != 2) continue;
+    }
+    int components = 0;
+    bool is_float = false, is_bool = false;
+    if (!strcmp(type, "float")) { components = 1; is_float = true; }
+    else if (!strcmp(type, "int") || !strcmp(type, "uint")) components = 1;
+    else if (!strcmp(type, "bool")) { components = 1; is_bool = true; }
+    else if (!strncmp(type, "vec", 3) && type[3] >= '2' && type[3] <= '4' && !type[4]) {
+      components = type[3] - '0'; is_float = true;
+    } else if ((type[0] == 'i' || type[0] == 'u' || type[0] == 'b') &&
+               !strncmp(type + 1, "vec", 3) && type[4] >= '2' && type[4] <= '4' && !type[5]) {
+      components = type[4] - '0'; is_bool = type[0] == 'b';
+    }
+    if (!components) continue;
+
+    /* The literals after '=', skipping identifiers (float[], vec3(...)). */
+    float floats[256];
+    GLint ints[256];
+    int count = 0;
+    bool plain = true;
+    for (char *c = equals + 1; c < end && count < 256;) {
+      if (isalpha((unsigned char)*c) || *c == '_') {
+        char *word = c;
+        while (c < end && (isalnum((unsigned char)*c) || *c == '_')) ++c;
+        size_t n = (size_t)(c - word);
+        if ((n == 4 && !strncmp(word, "true", 4)) || (n == 5 && !strncmp(word, "false", 5))) {
+          floats[count] = word[0] == 't' ? 1.0f : 0.0f;
+          ints[count++] = word[0] == 't' ? 1 : 0;
+        }
+        continue;
+      }
+      if (isdigit((unsigned char)*c) || *c == '.' ||
+          ((*c == '-' || *c == '+') && (isdigit((unsigned char)c[1]) || c[1] == '.'))) {
+        char *next = NULL;
+        double value = strtod(c, &next);
+        if (next == c) { ++c; continue; }
+        floats[count] = (float)value;
+        ints[count++] = (GLint)value;
+        c = next;
+        while (c < end && (*c == 'f' || *c == 'F' || *c == 'u' || *c == 'U')) ++c;
+        continue;
+      }
+      if (*c == '*' || *c == '/' || *c == '+' || *c == '-') plain = false; /* an expression */
+      ++c;
+    }
+    if (!plain || count == 0 || count % components) continue;
+
+    GLint location = _gl_GetUniformLocation(program, name);
+    if (location < 0) continue;
+    GLsizei elements = (GLsizei)(count / components);
+    if (is_float) {
+      switch (components) {
+        case 1: _gl_Uniform1fv(location, elements, floats); break;
+        case 2: _gl_Uniform2fv(location, elements, floats); break;
+        case 3: _gl_Uniform3fv(location, elements, floats); break;
+        default: _gl_Uniform4fv(location, elements, floats); break;
+      }
+    } else {
+      (void)is_bool; /* bools go through the int path, which stores ~0 for true */
+      switch (components) {
+        case 1: _gl_Uniform1iv(location, elements, ints); break;
+        case 2: _gl_Uniform2iv(location, elements, ints); break;
+        case 3: _gl_Uniform3iv(location, elements, ints); break;
+        default: _gl_Uniform4iv(location, elements, ints); break;
+      }
+    }
+  }
+  g_gl_context->bound_program = saved_program;
+  free(text);
+}
+
 void _gl_LinkProgram(GLuint p) {
   GLProgram *prog;
   GLShader *vertex_shader;
@@ -2974,8 +3906,7 @@ void _gl_LinkProgram(GLuint p) {
   }
 
   if (prog->attached_geometry_shader) {
-    replace_owned_string(&prog->info_log, "Geometry shaders are not supported by gx2gl yet.");
-    clear_program_runtime_state(prog);
+    link_program_with_geometry_shader(prog);
     return;
   }
 
@@ -3041,6 +3972,8 @@ void _gl_LinkProgram(GLuint p) {
   }
 
   replace_owned_string(&prog->info_log, "");
+  apply_uniform_initializers(p, vertex_shader->source);
+  apply_uniform_initializers(p, pixel_shader->source);
 }
 void _gl_UseProgram(GLuint p) {
   if (!g_gl_context) return;
@@ -3233,106 +4166,127 @@ void _gl_GetShaderSource(GLuint s, GLsizei b, GLsizei *l, GLchar *src) {
   if (!is_valid_shader(s)) return;
   copy_gl_string(g_shaders[s].source, b, l, src);
 }
-void _gl_GetUniformfv(GLuint p, GLint l, GLfloat *v) {
-  uint32_t words[16];
-  uint32_t actual_words = 0;
+/*
+ * One element of the uniform at public location `location` (arr[0] + i
+ * names element i), GL-packed: at most 16 words. Reads the value shadow
+ * when it covers the element, otherwise the uniform storage.
+ */
+static bool get_uniform_element_words(GLProgram *prog, GLint location,
+                                      uint32_t *out, uint32_t *out_words) {
+  static uint32_t big[1024];
+  uint32_t element = 0, actual = 0, type_words, stride;
+  GX2ShaderVarType type;
+  bool pixel_stage = false;
+  uint32_t block_index = 0, offset = 0;
 
-  if (!v) return;
-  if (!validate_program_object_name(p)) return;
+  location = resolve_uniform_location(prog, location, NULL, &element);
+  if (!get_uniform_var_by_location(prog, location, &pixel_stage, &type,
+                                   &block_index, &offset, NULL, NULL))
+    return false;
+  type_words = shader_var_type_word_count(type);
+  if (type_words == 0 || type_words > 16) return false;
+
+  if (get_program_uniform_value_shadow(prog, location, big, 1024u, &actual) &&
+      (element + 1u) * type_words <= actual) {
+    memcpy(out, big + element * type_words, type_words * sizeof(uint32_t));
+    *out_words = type_words;
+    return true;
+  }
+
+  /* Storage: every element starts on a vec4 register. */
+  stride = uniform_element_stride_bytes(prog, location);
+  if (location_is_direct(location)) {
+    bool virtual_block = stage_uses_virtual_uniform_block(prog, pixel_stage);
+    uint32_t at = (virtual_block ? offset : offset * sizeof(uint32_t)) +
+                  element * stride;
+    uint8_t *shadow = pixel_stage ? prog->ps_direct_uniform_shadow
+                                  : prog->vs_direct_uniform_shadow;
+    uint32_t size = pixel_stage ? prog->ps_direct_uniform_shadow_size
+                                : prog->vs_direct_uniform_shadow_size;
+    if (!shadow || at + type_words * sizeof(uint32_t) > size) return false;
+    for (uint32_t i = 0; i < type_words; ++i) {
+      uint32_t word;
+      memcpy(&word, shadow + at + i * sizeof(uint32_t), sizeof(word));
+      out[i] = virtual_block ? GPU_TO_CPU_32(word) : word;
+    }
+  } else {
+    UniformBlockShadow *block =
+        pixel_stage ? (block_index < prog->ps_block_count ? &prog->ps_blocks[block_index] : NULL)
+                    : (block_index < prog->vs_block_count ? &prog->vs_blocks[block_index] : NULL);
+    uint32_t at = offset + element * stride;
+    if (!block || !block->buffer || at + type_words * sizeof(uint32_t) > block->size)
+      return false;
+    for (uint32_t i = 0; i < type_words; ++i) {
+      uint32_t word;
+      memcpy(&word, (uint8_t *)block->buffer + at + i * sizeof(uint32_t), sizeof(word));
+      out[i] = GPU_TO_CPU_32(word);
+    }
+  }
+  *out_words = type_words;
+  return true;
+}
+
+static bool get_uniform_common(GLuint p, GLint l, uint32_t *words,
+                               uint32_t *count, GLint *sampler_binding,
+                               bool *is_sampler) {
+  *is_sampler = false;
+  if (!validate_program_object_name(p)) return false;
   if (l == -1) {
     _gl_set_error(GL_INVALID_OPERATION);
-    return;
+    return false;
   }
-  l = resolve_uniform_location(&g_programs[p], l);
-  if (location_is_sampler(l)) {
-    *v = (GLfloat)get_sampler_uniform_binding(&g_programs[p], l);
-    return;
+  uint32_t element = 0;
+  GLint internal = resolve_uniform_location(&g_programs[p], l, NULL, &element);
+  if (location_is_sampler(internal)) {
+    *is_sampler = true;
+    *sampler_binding = get_sampler_uniform_binding(&g_programs[p],
+                                                   internal + (GLint)element);
+    return true;
   }
-  if (get_program_uniform_value_shadow(&g_programs[p], l, words,
-                                       (uint32_t)(sizeof(words) / sizeof(words[0])),
-                                       &actual_words)) {
-    for (uint32_t i = 0; i < actual_words; ++i) {
-      memcpy(&v[i], &words[i], sizeof(GLfloat));
-    }
-    return;
-  }
-  if (read_uniform_words(&g_programs[p], l, words,
-                         (uint32_t)(sizeof(words) / sizeof(words[0])),
-                         &actual_words, NULL)) {
-    for (uint32_t i = 0; i < actual_words; ++i) {
-      memcpy(&v[i], &words[i], sizeof(GLfloat));
-    }
-    return;
-  }
+  if (get_uniform_element_words(&g_programs[p], l, words, count)) return true;
   _gl_set_error(GL_INVALID_OPERATION);
+  return false;
+}
+
+void _gl_GetUniformfv(GLuint p, GLint l, GLfloat *v) {
+  uint32_t words[16], count = 0;
+  GLint binding = 0;
+  bool is_sampler;
+
+  if (!v || !get_uniform_common(p, l, words, &count, &binding, &is_sampler)) return;
+  if (is_sampler) {
+    *v = (GLfloat)binding;
+    return;
+  }
+  memcpy(v, words, count * sizeof(uint32_t));
 }
 
 void _gl_GetUniformiv(GLuint p, GLint l, GLint *v) {
-  uint32_t words[16];
-  uint32_t actual_words = 0;
+  uint32_t words[16], count = 0;
+  GLint binding = 0;
+  bool is_sampler;
 
-  if (!v) return;
-  if (!validate_program_object_name(p)) return;
-  if (l == -1) {
-    _gl_set_error(GL_INVALID_OPERATION);
+  if (!v || !get_uniform_common(p, l, words, &count, &binding, &is_sampler)) return;
+  if (is_sampler) {
+    *v = binding;
     return;
   }
-  l = resolve_uniform_location(&g_programs[p], l);
-  if (location_is_sampler(l)) {
-    *v = get_sampler_uniform_binding(&g_programs[p], l);
-    return;
-  }
-  if (get_program_uniform_value_shadow(&g_programs[p], l, words,
-                                       (uint32_t)(sizeof(words) / sizeof(words[0])),
-                                       &actual_words)) {
-    for (uint32_t i = 0; i < actual_words; ++i) {
-      v[i] = (GLint)words[i];
-    }
-    return;
-  }
-  if (read_uniform_words(&g_programs[p], l, words,
-                         (uint32_t)(sizeof(words) / sizeof(words[0])),
-                         &actual_words, NULL)) {
-    for (uint32_t i = 0; i < actual_words; ++i) {
-      v[i] = (GLint)words[i];
-    }
-    return;
-  }
-  _gl_set_error(GL_INVALID_OPERATION);
+  memcpy(v, words, count * sizeof(uint32_t));
 }
 
 void _gl_GetUniformuiv(GLuint program, GLint location, GLuint *params) {
-  uint32_t words[16];
-  uint32_t actual_words = 0;
+  uint32_t words[16], count = 0;
+  GLint binding = 0;
+  bool is_sampler;
 
-  if (!params) return;
-  if (!validate_program_object_name(program)) return;
-  if (location == -1) {
-    _gl_set_error(GL_INVALID_OPERATION);
+  if (!params ||
+      !get_uniform_common(program, location, words, &count, &binding, &is_sampler))
+    return;
+  if (is_sampler) {
+    *params = (GLuint)binding;
     return;
   }
-  location = resolve_uniform_location(&g_programs[program], location);
-  if (location_is_sampler(location)) {
-    *params = (GLuint)get_sampler_uniform_binding(&g_programs[program], location);
-    return;
-  }
-  if (get_program_uniform_value_shadow(&g_programs[program], location, words,
-                                       (uint32_t)(sizeof(words) / sizeof(words[0])),
-                                       &actual_words)) {
-    for (uint32_t i = 0; i < actual_words; ++i) {
-      params[i] = words[i];
-    }
-    return;
-  }
-  if (read_uniform_words(&g_programs[program], location, words,
-                         (uint32_t)(sizeof(words) / sizeof(words[0])),
-                         &actual_words, NULL)) {
-    for (uint32_t i = 0; i < actual_words; ++i) {
-      params[i] = words[i];
-    }
-    return;
-  }
-  _gl_set_error(GL_INVALID_OPERATION);
+  memcpy(params, words, count * sizeof(uint32_t));
 }
 GLuint _gl_GetUniformBlockIndex(GLuint p, const GLchar *n) {
   GLProgram *prog;
@@ -3405,21 +4359,38 @@ GLint _gl_GetUniformLocation(GLuint p, const GLchar *name) {
   if (!prog->group) return -1;
 
   count = get_active_uniform_count(prog);
+  GLint base = 1;
   for (uint32_t i = 0; i < count; ++i) {
     ActiveUniformInfo info;
-    if (!get_active_uniform_info(prog, i, &info) || !info.name) {
+    if (!get_active_uniform_info(prog, i, &info)) {
+      base += 1;
       continue;
     }
-    if (strcmp(info.name, name) == 0) {
-      return (GLint)i + 1;
+    if (!info.name) {
+      base += uniform_element_count(&info);
+      continue;
     }
+    GLint n = uniform_element_count(&info);
     size_t info_name_length = strlen(info.name);
-    size_t query_name_length = strlen(name);
-    if (query_name_length == info_name_length + 3u &&
-        strncmp(info.name, name, info_name_length) == 0 &&
-        strcmp(name + info_name_length, "[0]") == 0) {
-      return (GLint)i + 1;
+    /* Reflection may already name arrays "x[0]": match on the base name. */
+    if (info_name_length > 3u &&
+        strcmp(info.name + info_name_length - 3u, "[0]") == 0)
+      info_name_length -= 3u;
+    if (strncmp(info.name, name, info_name_length) == 0) {
+      const char *rest = name + info_name_length;
+      if (rest[0] == '\0') {
+        return base;
+      }
+      if (rest[0] == '[') {
+        char *end = NULL;
+        long element = strtol(rest + 1, &end, 10);
+        if (end && end[0] == ']' && end[1] == '\0' && element >= 0 &&
+            element < n) {
+          return base + (GLint)element;
+        }
+      }
     }
+    base += n;
   }
   return -1;
 }
@@ -3583,7 +4554,7 @@ void _gl_GetActiveUniformBlockiv(GLuint p, GLuint i, GLenum n, GLint *v) {
     break;
   }
   case GL_UNIFORM_BLOCK_REFERENCED_BY_GEOMETRY_SHADER:
-    *v = GL_FALSE;
+    *v = block->geometry_block_index >= 0 ? GL_TRUE : GL_FALSE;
     break;
   case GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER:
     *v = block->vertex_block_index >= 0 ? GL_TRUE : GL_FALSE;
@@ -3798,8 +4769,15 @@ static void update_private_fragment_uniform(GLProgram *prog) {
   float height = color ? (float)color->surface.height
                        : (depth ? (float)depth->surface.height
                                 : (float)g_gl_context->viewport.height);
-  uint32_t word;
-  memcpy(&word, &height, sizeof(word));
+  /* gl_FragCoord.y = x + y * the hardware's: flipped on the default
+   * framebuffer only (see emit_viewport_state()). */
+  float transform[2] = {height, -1.0f};
+  if (!gl_draw_target_is_window()) {
+    transform[0] = 0.0f;
+    transform[1] = 1.0f;
+  }
+  uint32_t words[2];
+  memcpy(words, transform, sizeof(words));
   for (uint32_t i = 0; i < shader->uniformVarCount; ++i) {
     const GX2UniformVar *uniform = &shader->uniformVars[i];
     if (!is_private_fragment_uniform(uniform->name)) continue;
@@ -3808,28 +4786,31 @@ static void update_private_fragment_uniform(GLProgram *prog) {
       uint32_t index = (uint32_t)uniform->block;
       if (!prog->ps_blocks || index >= prog->ps_block_count ||
           !prog->ps_blocks[index].buffer ||
-          uniform->offset > prog->ps_blocks[index].size ||
-          sizeof(word) > prog->ps_blocks[index].size - uniform->offset) {
+          uniform_var_offset(uniform) > prog->ps_blocks[index].size ||
+          sizeof(words) > prog->ps_blocks[index].size - uniform_var_offset(uniform)) {
         continue;
       }
-      uint32_t swapped = CPU_TO_GPU_32(word);
-      memcpy((uint8_t *)prog->ps_blocks[index].buffer + uniform->offset,
-             &swapped, sizeof(swapped));
+      uint32_t swapped[2] = {CPU_TO_GPU_32(words[0]), CPU_TO_GPU_32(words[1])};
+      memcpy((uint8_t *)prog->ps_blocks[index].buffer + uniform_var_offset(uniform),
+             swapped, sizeof(swapped));
       DCFlushRange(prog->ps_blocks[index].buffer, prog->ps_blocks[index].size);
       continue;
     }
 
-    uint32_t offset = shader->mode == GX2_SHADER_MODE_UNIFORM_BLOCK
+    uint32_t offset = shader_mode_uses_blocks(shader->mode)
                           ? (uint32_t)uniform->offset
-                          : (uint32_t)uniform->offset * sizeof(word);
+                          : (uint32_t)uniform->offset * sizeof(uint32_t);
     if (!prog->ps_direct_uniform_shadow ||
         offset > prog->ps_direct_uniform_shadow_size ||
-        sizeof(word) > prog->ps_direct_uniform_shadow_size - offset) {
+        sizeof(words) > prog->ps_direct_uniform_shadow_size - offset) {
       continue;
     }
-    uint32_t value = shader->mode == GX2_SHADER_MODE_UNIFORM_BLOCK
-                         ? CPU_TO_GPU_32(word) : word;
-    memcpy(prog->ps_direct_uniform_shadow + offset, &value, sizeof(value));
+    uint32_t values[2] = {words[0], words[1]};
+    if (shader_mode_uses_blocks(shader->mode)) {
+      values[0] = CPU_TO_GPU_32(words[0]);
+      values[1] = CPU_TO_GPU_32(words[1]);
+    }
+    memcpy(prog->ps_direct_uniform_shadow + offset, values, sizeof(values));
   }
 
 
@@ -3867,6 +4848,7 @@ void gl_bind_shaders(void) {
   }
   if (prog->group->vertexShader) GX2SetVertexShader(prog->group->vertexShader);
   if (prog->group->pixelShader) GX2SetPixelShader(prog->group->pixelShader);
+  if (prog->geometry_set.geometry) bind_program_geometry_stage(prog);
   if (shader_mode == GX2_SHADER_MODE_UNIFORM_BLOCK ||
       shader_mode == GX2_SHADER_MODE_GEOMETRY_SHADER) {
     GX2Invalidate(GX2_INVALIDATE_MODE_SHADER, NULL, 0xFFFFFFFFu);
@@ -3894,9 +4876,10 @@ void gl_bind_program_textures(void) {
   if (!prog->group || !prog->linked) return;
 
   bind_stage_samplers(prog->pixel_sampler_units, prog->pixel_sampler_bindings,
-                      prog->pixel_sampler_targets, true);
+                      prog->pixel_sampler_targets, GX2GL_STAGE_PIXEL);
   bind_stage_samplers(prog->vertex_sampler_units, prog->vertex_sampler_bindings,
-                      prog->vertex_sampler_targets, false);
+                      prog->vertex_sampler_targets, GX2GL_STAGE_VERTEX);
+  if (prog->geometry_set.geometry) bind_program_geometry_samplers(prog);
 }
 
 #ifdef __cplusplus

@@ -4,6 +4,7 @@
 #include "core/gl_vao.h"
 #include "core/gl_buffer.h"
 #include "core/gl_framebuffer.h"
+#include "core/gl_shader.h"
 #include <gx2/draw.h>
 #include <gx2/enum.h>
 #include <stdint.h>
@@ -479,10 +480,11 @@ static void set_restart_index_for_draw(void) {
 static void draw_arrays_checked(GX2PrimitiveMode prim, GLint first,
                                 GLsizei count, GLsizei instancecount) {
   if (count == 0 || instancecount == 0) return;
-  if (prim == GX2_PRIMITIVE_MODE_LINES_ADJACENCY ||
-      prim == GX2_PRIMITIVE_MODE_LINE_STRIP_ADJACENCY ||
-      prim == GX2_PRIMITIVE_MODE_TRIANGLES_ADJACENCY ||
-      prim == GX2_PRIMITIVE_MODE_TRIANGLE_STRIP_ADJACENCY) {
+  if ((prim == GX2_PRIMITIVE_MODE_LINES_ADJACENCY ||
+       prim == GX2_PRIMITIVE_MODE_LINE_STRIP_ADJACENCY ||
+       prim == GX2_PRIMITIVE_MODE_TRIANGLES_ADJACENCY ||
+       prim == GX2_PRIMITIVE_MODE_TRIANGLE_STRIP_ADJACENCY) &&
+      !gl_bound_program_has_geometry_shader()) {
     uint32_t byte_count;
     if (!multiply_u32(count, sizeof(uint32_t), &byte_count)) {
       _gl_set_error(GL_OUT_OF_MEMORY);
@@ -513,10 +515,11 @@ static bool draw_elements_checked(GX2PrimitiveMode prim, GLsizei count,
 
   if (count == 0 || instancecount == 0) return true;
   if (!prepare_indices(count, indices, index_info, &prepared)) return false;
-  if (prim == GX2_PRIMITIVE_MODE_LINES_ADJACENCY ||
-      prim == GX2_PRIMITIVE_MODE_LINE_STRIP_ADJACENCY ||
-      prim == GX2_PRIMITIVE_MODE_TRIANGLES_ADJACENCY ||
-      prim == GX2_PRIMITIVE_MODE_TRIANGLE_STRIP_ADJACENCY) {
+  if ((prim == GX2_PRIMITIVE_MODE_LINES_ADJACENCY ||
+       prim == GX2_PRIMITIVE_MODE_LINE_STRIP_ADJACENCY ||
+       prim == GX2_PRIMITIVE_MODE_TRIANGLES_ADJACENCY ||
+       prim == GX2_PRIMITIVE_MODE_TRIANGLE_STRIP_ADJACENCY) &&
+      !gl_bound_program_has_geometry_shader()) {
     const bool ok = DrawAdjacencyWithoutGeometryShader(
         prim, count, &prepared, instancecount, basevertex,
         g_gl_context->primitive_restart_enabled);
@@ -531,7 +534,17 @@ static bool draw_elements_checked(GX2PrimitiveMode prim, GLsizei count,
 
   if (prepared_count > 0) {
     set_restart_index_for_draw();
-    if (prim == GX2_PRIMITIVE_MODE_TRIANGLES && prepared_count > 12288) {
+    // Index data that lives in a GL buffer is already in GPU-visible memory,
+    // so it can be drawn directly whatever its size. Only indices we built
+    // ourselves (owned, freed right after this call) have to be copied into
+    // the command buffer, and large ones are split to keep each immediate
+    // packet small. Large buffer-backed U32 draws used to go through the
+    // immediate path and came out mostly missing.
+    if (!prepared.owned_indices && !index_info->widen_u8) {
+      GX2DrawIndexedEx(prim, (uint32_t)prepared_count, prepared.gx2_type,
+                       prepared.indices, (uint32_t)basevertex,
+                       (uint32_t)instancecount);
+    } else if (prim == GX2_PRIMITIVE_MODE_TRIANGLES && prepared_count > 12288) {
       const size_t IndexBytes = GetPreparedIndexSize(&prepared);
       for (uint32_t Start = 0; Start < (uint32_t)prepared_count; Start += 3072) {
         uint32_t Count = (uint32_t)prepared_count - Start;

@@ -1,4 +1,5 @@
 #include "gl_texture.h"
+#include "gl_stats.h"
 #include "gl_buffer.h"
 #include "gl_context.h"
 #include "gl_framebuffer.h"
@@ -378,13 +379,14 @@ static void free_gx2_texture_storage(GX2Texture *texture) {
   if (texture->surface.image) {
     log_texture_step("free_gx2_texture_storage: freeing image=%p",
                      texture->surface.image);
-    gl_mem_free(GL_MEM_TYPE_MEM2, texture->surface.image);
+    /* Queued draws may still sample it. */
+    gl_mem_free_deferred(GL_MEM_TYPE_MEM2, texture->surface.image);
     texture->surface.image = NULL;
   }
   if (texture->surface.mipmaps) {
     log_texture_step("free_gx2_texture_storage: freeing mipmaps=%p",
                      texture->surface.mipmaps);
-    gl_mem_free(GL_MEM_TYPE_MEM2, texture->surface.mipmaps);
+    gl_mem_free_deferred(GL_MEM_TYPE_MEM2, texture->surface.mipmaps);
     texture->surface.mipmaps = NULL;
   }
   log_texture_step("free_gx2_texture_storage: done");
@@ -1189,9 +1191,35 @@ static uint32_t RgtcTextureChannels(GLint Format) {
          Format == GL_COMPRESSED_SIGNED_RG_RGTC2 ? 2u : 1u;
 }
 
+static bool get_texture_format_info_impl(GLint internalformat, GLenum format,
+                                         GLenum type, bool validate_upload,
+                                         TextureFormatInfo *info);
+
+/*
+ * Many of the unsized formats below don't set src_bytes_per_component.
+ * The row converter reads component i at i * src_bytes_per_component, so
+ * with 0 every component came from the first byte: GL_RGBA uploads stored
+ * (R, R, R, R) and lost their alpha (Yamagi Quake II's HUD, water and
+ * explosions). Derive it from the texel size when it's missing.
+ */
 static bool get_texture_format_info(GLint internalformat, GLenum format,
                                     GLenum type, bool validate_upload,
                                     TextureFormatInfo *info) {
+  if (!get_texture_format_info_impl(internalformat, format, type,
+                                    validate_upload, info)) {
+    return false;
+  }
+  if (info->src_bytes_per_component == 0 && info->src_components > 0 &&
+      info->src_bytes_per_texel >= info->src_components) {
+    info->src_bytes_per_component =
+        info->src_bytes_per_texel / info->src_components;
+  }
+  return true;
+}
+
+static bool get_texture_format_info_impl(GLint internalformat, GLenum format,
+                                         GLenum type, bool validate_upload,
+                                         TextureFormatInfo *info) {
   memset(info, 0, sizeof(*info));
   info->src_format = format;
   info->src_type = type;
@@ -1663,11 +1691,27 @@ static bool calc_level_layout(GLenum target, GX2SurfaceFormat format,
   surface.use = GX2_SURFACE_USE_TEXTURE;
   surface.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
 
+  const uint32_t level_width = surface.width;
+  const uint32_t level_height = surface.height;
+
+  /* The GPU's address library pads mip levels after the first to power
+     of two sizes (that's how GX2 lays out mipLevelOffset[]), so levels of
+     a non-power-of-two texture have a wider pitch than the same size as
+     a texture of its own. Without this their rows were written at the
+     wrong place and the levels sampled black or as garbage. */
+  if (level > 0) {
+    uint32_t pow2_width = 1, pow2_height = 1;
+    while (pow2_width < surface.width) pow2_width <<= 1;
+    while (pow2_height < surface.height) pow2_height <<= 1;
+    surface.width = pow2_width;
+    surface.height = pow2_height;
+  }
+
   GX2CalcSurfaceSizeAndAlignment(&surface);
 
   layout->dim = dim;
-  layout->width = (GLsizei)surface.width;
-  layout->height = (GLsizei)surface.height;
+  layout->width = (GLsizei)level_width;
+  layout->height = (GLsizei)level_height;
   layout->depth = (GLsizei)surface.depth;
   layout->pitch = surface.pitch;
   layout->image_size = surface.imageSize;
@@ -1687,8 +1731,10 @@ static uint8_t *get_texture_level_ptr_from_gx2(const GX2Texture *texture,
   if (!texture->surface.mipmaps) {
     return NULL;
   }
+  /* GX2 keeps mip level 1 at the start of the mipmaps block: its
+     mipLevelOffset[0] is the offset from the base image instead. */
   return (uint8_t *)texture->surface.mipmaps +
-         texture->surface.mipLevelOffset[level - 1];
+         (level == 1 ? 0 : texture->surface.mipLevelOffset[level - 1]);
 }
 
 static uint8_t *get_texture_level_ptr(const GLTexture *tex, uint32_t level) {
@@ -1712,6 +1758,15 @@ static void init_sampler_state(GX2Sampler *sampler, GLenum min_filter,
                          map_mip_filter(min_filter));
   GX2InitSamplerClamping(sampler, map_wrap(wrap_s), map_wrap(wrap_t),
                          map_wrap(wrap_r));
+  /* GL's defaults are -1000 and 1000. GX2 stores these as unsigned 4.6
+     fixed point and doesn't clamp them: -1000 became the largest minimum
+     LOD, so every mipmapped texture showed only its smallest level. */
+  if (!(min_lod >= 0.0f)) min_lod = 0.0f;
+  if (min_lod > 15.0f) min_lod = 15.0f;
+  if (!(max_lod >= 0.0f)) max_lod = 0.0f;
+  if (max_lod > 15.0f) max_lod = 15.0f;
+  if (lod_bias < -31.0f) lod_bias = -31.0f;
+  if (lod_bias > 31.0f) lod_bias = 31.0f;
   GX2InitSamplerLOD(sampler, min_lod, max_lod, lod_bias);
   GX2InitSamplerBorderType(sampler, map_border_type(border_color));
   if (compare_mode == GL_COMPARE_REF_TO_TEXTURE) {
@@ -1734,7 +1789,33 @@ static void init_sampler_object(GLSampler *sampler) {
                      sampler->compare_mode, sampler->compare_func);
 }
 
-static bool rebuild_texture_storage(GLTexture *tex, GLsizei width,
+/*
+ * Writes back what the CPU wrote into a texture's storage (clearing it,
+ * copying preserved levels, generating mipmaps) so the GPU sees it, not
+ * whatever the memory held before.
+ */
+static void flush_texture_storage(GX2Texture *texture) {
+  if (texture->surface.image && texture->surface.imageSize) {
+    DCFlushRange(texture->surface.image, texture->surface.imageSize);
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, texture->surface.image,
+                  texture->surface.imageSize);
+  }
+  if (texture->surface.mipmaps && texture->surface.mipmapSize) {
+    DCFlushRange(texture->surface.mipmaps, texture->surface.mipmapSize);
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, texture->surface.mipmaps,
+                  texture->surface.mipmapSize);
+  }
+}
+
+/* Set by glTexImage2D() while it rebuilds the storage of a level 0 it's
+ * about to fill completely: then the new storage is neither cleared nor
+ * flushed here, as the upload writes and flushes all of it. For a 1024x512
+ * lightmap that was a third of the upload time. */
+static bool g_storage_filled_by_caller;
+/* glTexStorage leaves contents undefined: skip zeroing the new storage. */
+static bool g_storage_contents_undefined;
+
+static bool rebuild_texture_storage_impl(GLTexture *tex, GLsizei width,
                                     GLsizei height, GLsizei depth,
                                     GLint internalformat,
                                     uint32_t mip_levels,
@@ -1805,7 +1886,10 @@ static bool rebuild_texture_storage(GLTexture *tex, GLsizei width,
     }
     log_texture_step("rebuild_texture_storage: image allocation ok ptr=%p",
                      new_texture.surface.image);
-    memset(new_texture.surface.image, 0, new_texture.surface.imageSize);
+    if (!g_storage_contents_undefined &&
+        !(g_storage_filled_by_caller && mip_levels == 1)) {
+      memset(new_texture.surface.image, 0, new_texture.surface.imageSize);
+    }
     log_texture_step("rebuild_texture_storage: image cleared");
   }
 
@@ -1823,8 +1907,7 @@ static bool rebuild_texture_storage(GLTexture *tex, GLsizei width,
     }
     log_texture_step("rebuild_texture_storage: mip allocation ok ptr=%p",
                      new_texture.surface.mipmaps);
-    memset(new_texture.surface.mipmaps, 0, new_texture.surface.mipmapSize);
-    log_texture_step("rebuild_texture_storage: mipmaps cleared");
+    /* Mip levels are filled by uploads or glGenerateMipmap. */
   }
 
   old_texture = tex->gx2_texture;
@@ -1866,6 +1949,11 @@ static bool rebuild_texture_storage(GLTexture *tex, GLsizei width,
     clear_texture_level_state(tex);
   }
 
+  if (!g_storage_contents_undefined &&
+      !(g_storage_filled_by_caller && mip_levels == 1)) {
+    flush_texture_storage(&tex->gx2_texture);
+  }
+
   log_texture_step("rebuild_texture_storage: before GX2InitTextureRegs");
   GX2InitTextureRegs(&tex->gx2_texture);
   update_texture_view(tex);
@@ -1875,6 +1963,14 @@ static bool rebuild_texture_storage(GLTexture *tex, GLsizei width,
   }
   log_texture_step("rebuild_texture_storage: success");
   return true;
+}
+
+/* Timed for the frame statistics (GX2GL_GetFrameStats). */
+static bool rebuild_texture_storage(GLTexture *tex, GLsizei width, GLsizei height, GLsizei depth, GLint internalformat, uint32_t mip_levels, bool preserve_existing) {
+  gl_stats_time_t start = GL_STATS_NOW();
+  bool ok = rebuild_texture_storage_impl(tex, width, height, depth, internalformat, mip_levels, preserve_existing);
+  g_gl_frame_stats.texture_storage_us += GL_STATS_US(GL_STATS_NOW() - start);
+  return ok;
 }
 
 static bool multisample_format_is_integer(GX2SurfaceFormat format) {
@@ -3002,6 +3098,34 @@ static void copy_texture_row_unswapped(uint8_t *dst, const uint8_t *src,
       }
       return;
     }
+    /* The common 8-bit cases, without going through floats: the generic
+     * loop below costs a few nanoseconds per texel, which is 100+ ms for a
+     * 1024x512 lightmap on the Wii U. Same results. */
+    if (info->dst_bytes_per_texel == 4 && info->src_type == GL_UNSIGNED_BYTE &&
+        info->src_bytes_per_component == 1) {
+      if (info->src_format == GL_RGBA && info->src_bytes_per_texel == 4) {
+        memcpy(dst, src, texel_count * 4u);
+        return;
+      }
+      if (info->src_format == GL_BGRA && info->src_bytes_per_texel == 4) {
+        for (uint32_t i = 0; i < texel_count; ++i) {
+          const uint8_t *s = src + (size_t)i * 4u;
+          uint8_t *d = dst + (size_t)i * 4u;
+          d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3];
+        }
+        return;
+      }
+      if ((info->src_format == GL_RGB || info->src_format == GL_BGR) &&
+          info->src_bytes_per_texel == 3) {
+        const uint32_t r = info->src_format == GL_BGR ? 2u : 0u;
+        for (uint32_t i = 0; i < texel_count; ++i) {
+          const uint8_t *s = src + (size_t)i * 3u;
+          uint8_t *d = dst + (size_t)i * 4u;
+          d[0] = s[r]; d[1] = s[1]; d[2] = s[2u - r]; d[3] = 255u;
+        }
+        return;
+      }
+    }
     if (info->dst_bytes_per_texel == 4 &&
         (info->src_format == GL_RED || info->src_format == GL_RG ||
          info->src_format == GL_RGB || info->src_format == GL_RGBA ||
@@ -4084,7 +4208,7 @@ static bool UploadRgtcRegion(GLTexture *Texture, GLint Level,
   return true;
 }
 
-static bool upload_texture_level(GLTexture *tex, GLint level, GLsizei width,
+static bool upload_texture_level_impl(GLTexture *tex, GLint level, GLsizei width,
                                  GLsizei height, GLsizei depth,
                                  const TextureFormatInfo *info,
                                  const GLvoid *pixels) {
@@ -4139,6 +4263,14 @@ static bool upload_texture_level(GLTexture *tex, GLint level, GLsizei width,
   DCFlushRange(dst, layout.image_size);
   GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, dst, layout.image_size);
   return true;
+}
+
+/* Timed for the frame statistics (GX2GL_GetFrameStats). */
+static bool upload_texture_level(GLTexture *tex, GLint level, GLsizei width, GLsizei height, GLsizei depth, const TextureFormatInfo *info, const GLvoid *pixels) {
+  gl_stats_time_t start = GL_STATS_NOW();
+  bool ok = upload_texture_level_impl(tex, level, width, height, depth, info, pixels);
+  g_gl_frame_stats.texture_copy_us += GL_STATS_US(GL_STATS_NOW() - start);
+  return ok;
 }
 
 static bool upload_texture_sub_region(GLTexture *tex, GLint level,
@@ -4365,8 +4497,28 @@ static bool generate_mipmap_level(GLTexture *tex, uint32_t dst_level,
       uint8_t *dst_row = dst_slice + (uint32_t)y * dst_row_bytes;
       uint32_t src_y0 = (uint32_t)y * 2u;
       uint32_t src_y_count = src_y0 + 1u < (uint32_t)src_layout.height ? 2u : 1u;
+      GLsizei x_start = 0;
 
-      for (GLsizei x = 0; x < dst_layout.width; ++x) {
+      /* RGBA8 2x2 boxes in one go; the general loop below does the rest. */
+      if (info->bytes_per_component == 1 && info->dst_bytes_per_texel == 4 &&
+          info->dst_components == 4 && src_z_count == 1 && src_y_count == 2) {
+        const uint8_t *r0 = src_base + src_z0 * src_layout.slice_size +
+                            src_y0 * src_row_bytes;
+        const uint8_t *r1 = r0 + src_row_bytes;
+        GLsizei full = (GLsizei)(src_layout.width / 2u);
+        if (full > dst_layout.width) full = dst_layout.width;
+        for (GLsizei x = 0; x < full; ++x) {
+          const uint8_t *a = r0 + (uint32_t)x * 8u;
+          const uint8_t *b = r1 + (uint32_t)x * 8u;
+          uint8_t *d = dst_row + (uint32_t)x * 4u;
+          for (uint32_t c = 0; c < 4; ++c) {
+            d[c] = (uint8_t)(((uint32_t)a[c] + a[c + 4] + b[c] + b[c + 4] + 2u) / 4u);
+          }
+        }
+        x_start = full;
+      }
+
+      for (GLsizei x = x_start; x < dst_layout.width; ++x) {
         uint32_t src_x0 = (uint32_t)x * 2u;
         uint32_t src_x_count =
             src_x0 + 1u < (uint32_t)src_layout.width ? 2u : 1u;
@@ -4941,7 +5093,7 @@ void _gl_DeleteTextures(GLsizei n, const GLuint *textures) {
     GLuint id = textures[i];
     if (id > 0 && id < MAX_TEXTURES &&
         (g_textures[id].reserved || g_textures[id].in_use)) {
-      gl_framebuffer_mark_texture_dirty(id);
+      gl_framebuffer_forget_texture(id);
       for (int u = 0; u < GL33_MAX_TEXTURE_UNITS; u++) {
         if (g_gl_context->bound_texture_1d[u] == id) {
           g_gl_context->bound_texture_1d[u] = 0;
@@ -5298,9 +5450,75 @@ static bool valid_depth_texture_source(GLint internalformat, GLenum format,
   }
 }
 
+/* GL_ARB_texture_storage: all the levels in one allocation. Defining them
+ * one glTexImage2D() at a time reallocates and copies the whole texture
+ * for every level, which for a 4096x4096 atlas needs two copies at once
+ * (GL_OUT_OF_MEMORY in a fragmented heap) and takes seconds. */
+void _gl_TexStorage2D(GLenum target, GLsizei levels, GLenum internalformat,
+                      GLsizei width, GLsizei height) {
+  GLTexture *tex;
+  GLsizei max_dim;
+  GLsizei max_levels = 1;
+
+  if (!g_gl_context) {
+    return;
+  }
+  if (target != GL_TEXTURE_2D && target != GL_TEXTURE_CUBE_MAP) {
+    _gl_set_error(GL_INVALID_ENUM);
+    return;
+  }
+  tex = get_bound_texture(target);
+  if (!tex) {
+    _gl_set_error(GL_INVALID_OPERATION);
+    return;
+  }
+  max_dim = width > height ? width : height;
+  while (max_dim > 1) {
+    max_dim >>= 1;
+    ++max_levels;
+  }
+  if (levels < 1 || width < 1 || height < 1 || width > 8192 || height > 8192 ||
+      levels > max_levels || levels > GX2GL_MAX_TEXTURE_LEVELS ||
+      (target == GL_TEXTURE_CUBE_MAP && width != height)) {
+    _gl_set_error(GL_INVALID_VALUE);
+    return;
+  }
+  g_storage_contents_undefined = true;
+  bool storage_ok = rebuild_texture_storage(tex, width, height,
+                               target == GL_TEXTURE_CUBE_MAP ? 6 : 1,
+                               (GLint)internalformat, (uint32_t)levels,
+                               false);
+  g_storage_contents_undefined = false;
+  if (!storage_ok) {
+    _gl_set_error(GL_OUT_OF_MEMORY);
+    return;
+  }
+  for (uint32_t level = 0; level < (uint32_t)levels; ++level) {
+    if (target == GL_TEXTURE_CUBE_MAP) {
+      for (uint32_t face = 0; face < 6u; ++face) {
+        mark_texture_level_defined(tex, level, face);
+      }
+    } else {
+      mark_texture_level_defined(tex, level, 0);
+    }
+  }
+}
+
+/* GL 3.3 still accepts the unsized sRGB formats (GL_SRGB, GL_SRGB_ALPHA);
+ * the rest of the texture code knows only their sized forms. */
+#ifndef GL_SRGB_ALPHA
+#define GL_SRGB_ALPHA 0x8C42
+#endif
+static GLint sized_srgb_internal_format(GLint internalformat) {
+  if (internalformat == GL_SRGB) return GL_SRGB8;
+  if (internalformat == GL_SRGB_ALPHA) return GL_SRGB8_ALPHA8;
+  return internalformat;
+}
+
 void _gl_TexImage2D(GLenum target, GLint level, GLint internalformat,
                     GLsizei width, GLsizei height, GLint border, GLenum format,
                     GLenum type, const GLvoid *pixels) {
+  internalformat = (GLint)sized_srgb_internal_format((GLint)internalformat);
   GLTexture *tex;
   TextureFormatInfo info;
   GLsizei expected_width;
@@ -5388,8 +5606,15 @@ void _gl_TexImage2D(GLenum target, GLint level, GLint internalformat,
       }
     } else {
       log_texture_step("_gl_TexImage2D: rebuilding level 0 storage");
-      if (!rebuild_texture_storage(tex, storage_width, storage_height,
-                                   storage_depth, internalformat, 1, false)) {
+      g_storage_filled_by_caller =
+          upload_pixels != NULL && bind_target != GL_TEXTURE_1D_ARRAY &&
+          storage_width == width && storage_height == height &&
+          storage_depth == 1;
+      bool rebuilt = rebuild_texture_storage(tex, storage_width, storage_height,
+                                             storage_depth, internalformat, 1,
+                                             false);
+      g_storage_filled_by_caller = false;
+      if (!rebuilt) {
         log_texture_step("_gl_TexImage2D: rebuild failed");
         _gl_set_error(GL_OUT_OF_MEMORY);
         return;
@@ -5470,6 +5695,7 @@ void _gl_TexImage2D(GLenum target, GLint level, GLint internalformat,
 void _gl_TexImage3D(GLenum target, GLint level, GLint internalformat,
                     GLsizei width, GLsizei height, GLsizei depth, GLint border,
                     GLenum format, GLenum type, const GLvoid *pixels) {
+  internalformat = (GLint)sized_srgb_internal_format((GLint)internalformat);
   GLTexture *tex;
   TextureFormatInfo info;
   GLsizei expected_width;
@@ -5713,6 +5939,7 @@ void _gl_TexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
 void _gl_CopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
                         GLint x, GLint y, GLsizei width, GLsizei height,
                         GLint border) {
+  internalformat = (GLenum)sized_srgb_internal_format((GLint)internalformat);
   GLTexture *tex;
   TextureFormatInfo info;
   GLsizei expected_width;
@@ -6813,6 +7040,7 @@ void _gl_GetSamplerParameterfv(GLuint sampler, GLenum pname, GLfloat *params) {
 void _gl_TexImage1D(GLenum target, GLint level, GLint internalformat,
                    GLsizei width, GLint border, GLenum format,
                    GLenum type, const GLvoid *pixels) {
+  internalformat = (GLint)sized_srgb_internal_format((GLint)internalformat);
   GLTexture *tex;
   TextureFormatInfo info;
   GLsizei expected_width;
@@ -6948,6 +7176,7 @@ void _gl_TexSubImage1D(GLenum target, GLint level, GLint xoffset,
 
 void _gl_CopyTexImage1D(GLenum target, GLint level, GLenum internalformat,
                         GLint x, GLint y, GLsizei width, GLint border) {
+  internalformat = (GLenum)sized_srgb_internal_format((GLint)internalformat);
   GLTexture *tex;
   TextureFormatInfo info;
   uint8_t *upload_pixels;
@@ -7851,6 +8080,7 @@ void _gl_GenerateMipmap(GLenum target) {
     }
   }
 
+  flush_texture_storage(&tex->gx2_texture);
   update_texture_view(tex);
   tex->complete = true;
   if (texture_name != 0) {
