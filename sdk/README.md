@@ -11,6 +11,23 @@ for Wii U homebrew, with geometry shader support.
 
 Needs devkitPro with the Wii U toolchain (wut) and CMake.
 
+## Writing an app
+
+The template already does all of this; keep it when you start from scratch.
+
+- **Read input every frame** with `VPADRead`, and also `KPADReadEx` if you
+  support Wii Remotes, even if the app ignores the result. Aroma plugins
+  (screenshots, the plugin menu, other button combos) see the buttons by
+  hooking those calls. An app that never reads input makes them look broken.
+- **Keep the standard loop**: `while (WHBProcIsRunning()) { ...;
+  GX2GL_Present(); }`, then `GX2GL_DeleteContext()`. When the app is closed
+  from the HOME Menu, gx2gl notices that the GPU buffers were released and
+  skips GPU work in that cleanup. Before v0.5.1-gs the console could freeze on
+  exit.
+- **Don't hard-code 1280x720.** The TV buffer follows the console's video
+  setting (480p, 720p or 1080p). The default viewport already covers it. If
+  you set one yourself, read the size from `WHBGfxGetTVColourBuffer()`.
+
 This is an experimental build of work in progress on both projects:
 gx2gl is mid-rewrite and not conformant yet, and geometry shader support has
 only been run with small shaders. Report problems with the log your app writes.
