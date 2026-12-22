@@ -1,4 +1,5 @@
 #include "gx2gl_cafeglsl.h"
+#include "gx2gl_shader_cache.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -60,7 +61,11 @@ bool gx2gl_cafeglsl_is_available(void) {
     return g_cafeglsl_state.available;
 }
 
-GX2VertexShader *gx2gl_cafeglsl_compile_vertex_shader(
+static const char *raw_compiler_version(void) {
+    return g_cafeglsl_state.available ? GetGLSLCompilerVersion() : "";
+}
+
+static GX2VertexShader *raw_compile_vertex_shader(
     const char *shader_source, char *info_log_out, int info_log_max_length,
     gx2gl_cafeglsl_flag_t flags) {
     if (!gx2gl_cafeglsl_init()) return NULL;
@@ -75,7 +80,7 @@ GX2VertexShader *gx2gl_cafeglsl_compile_vertex_shader(
     return shader;
 }
 
-GX2PixelShader *gx2gl_cafeglsl_compile_pixel_shader(
+static GX2PixelShader *raw_compile_pixel_shader(
     const char *shader_source, char *info_log_out, int info_log_max_length,
     gx2gl_cafeglsl_flag_t flags) {
     if (!gx2gl_cafeglsl_init()) return NULL;
@@ -91,7 +96,7 @@ GX2PixelShader *gx2gl_cafeglsl_compile_pixel_shader(
     return shader;
 }
 
-void gx2gl_cafeglsl_free_vertex_shader(GX2VertexShader *shader) {
+static void raw_free_vertex_shader(GX2VertexShader *shader) {
     if (!g_cafeglsl_state.available || !shader) return;
     FreeVertexShader(shader);
     if (g_cafeglsl_state.vertex_shader_count > 0)
@@ -99,7 +104,7 @@ void gx2gl_cafeglsl_free_vertex_shader(GX2VertexShader *shader) {
     gx2gl_cafeglsl_finish_deferred_release();
 }
 
-void gx2gl_cafeglsl_free_pixel_shader(GX2PixelShader *shader) {
+static void raw_free_pixel_shader(GX2PixelShader *shader) {
     if (!g_cafeglsl_state.available || !shader) return;
     FreePixelShader(shader);
     if (g_cafeglsl_state.pixel_shader_count > 0)
@@ -113,7 +118,7 @@ bool gx2gl_cafeglsl_supports_geometry_shaders(void) {
     return true;
 }
 
-bool gx2gl_cafeglsl_compile_geometry_set(const char *vertex_source,
+static bool raw_compile_geometry_set(const char *vertex_source,
                                          const char *geometry_source,
                                          const char *pixel_source,
                                          gx2gl_cafeglsl_geometry_set_t *out,
@@ -136,7 +141,7 @@ bool gx2gl_cafeglsl_compile_geometry_set(const char *vertex_source,
     return true;
 }
 
-void gx2gl_cafeglsl_free_geometry_set(gx2gl_cafeglsl_geometry_set_t *set) {
+static void raw_free_geometry_set(gx2gl_cafeglsl_geometry_set_t *set) {
     if (!set || !set->geometry) return;
     if (g_cafeglsl_state.available) {
         FreeShaders(set->vertex, set->pixel);
@@ -154,7 +159,7 @@ bool gx2gl_cafeglsl_supports_geometry_shaders(void) {
     return false;
 }
 
-bool gx2gl_cafeglsl_compile_geometry_set(const char *, const char *, const char *,
+static bool raw_compile_geometry_set(const char *, const char *, const char *,
                                          gx2gl_cafeglsl_geometry_set_t *out,
                                          char *info_log_out, int info_log_max_length,
                                          gx2gl_cafeglsl_flag_t) {
@@ -165,7 +170,7 @@ bool gx2gl_cafeglsl_compile_geometry_set(const char *, const char *, const char 
     return false;
 }
 
-void gx2gl_cafeglsl_free_geometry_set(gx2gl_cafeglsl_geometry_set_t *set) {
+static void raw_free_geometry_set(gx2gl_cafeglsl_geometry_set_t *set) {
     if (set) *set = (gx2gl_cafeglsl_geometry_set_t){NULL, NULL, NULL};
 }
 
@@ -357,7 +362,11 @@ bool gx2gl_cafeglsl_is_available(void) {
     return g_cafeglsl_state.available;
 }
 
-GX2VertexShader *gx2gl_cafeglsl_compile_vertex_shader(const char *shader_source,
+static const char *raw_compiler_version(void) {
+    return g_cafeglsl_state.get_version ? g_cafeglsl_state.get_version() : "";
+}
+
+static GX2VertexShader *raw_compile_vertex_shader(const char *shader_source,
                                                       char *info_log_out,
                                                       int info_log_max_length,
                                                       gx2gl_cafeglsl_flag_t flags) {
@@ -388,7 +397,7 @@ GX2VertexShader *gx2gl_cafeglsl_compile_vertex_shader(const char *shader_source,
     return shader;
 }
 
-GX2PixelShader *gx2gl_cafeglsl_compile_pixel_shader(const char *shader_source,
+static GX2PixelShader *raw_compile_pixel_shader(const char *shader_source,
                                                     char *info_log_out,
                                                     int info_log_max_length,
                                                     gx2gl_cafeglsl_flag_t flags) {
@@ -419,7 +428,7 @@ GX2PixelShader *gx2gl_cafeglsl_compile_pixel_shader(const char *shader_source,
     return shader;
 }
 
-void gx2gl_cafeglsl_free_vertex_shader(GX2VertexShader *shader) {
+static void raw_free_vertex_shader(GX2VertexShader *shader) {
     if (g_cafeglsl_state.available && shader) {
         g_cafeglsl_state.free_vertex_shader(shader);
         if (g_cafeglsl_state.vertex_shader_count > 0) {
@@ -429,7 +438,7 @@ void gx2gl_cafeglsl_free_vertex_shader(GX2VertexShader *shader) {
     }
 }
 
-void gx2gl_cafeglsl_free_pixel_shader(GX2PixelShader *shader) {
+static void raw_free_pixel_shader(GX2PixelShader *shader) {
     if (g_cafeglsl_state.available && shader) {
         g_cafeglsl_state.free_pixel_shader(shader);
         if (g_cafeglsl_state.pixel_shader_count > 0) {
@@ -444,7 +453,7 @@ bool gx2gl_cafeglsl_supports_geometry_shaders(void) {
            g_cafeglsl_state.free_geometry_shader;
 }
 
-bool gx2gl_cafeglsl_compile_geometry_set(const char *vertex_source,
+static bool raw_compile_geometry_set(const char *vertex_source,
                                          const char *geometry_source,
                                          const char *pixel_source,
                                          gx2gl_cafeglsl_geometry_set_t *out,
@@ -475,7 +484,7 @@ bool gx2gl_cafeglsl_compile_geometry_set(const char *vertex_source,
     return true;
 }
 
-void gx2gl_cafeglsl_free_geometry_set(gx2gl_cafeglsl_geometry_set_t *set) {
+static void raw_free_geometry_set(gx2gl_cafeglsl_geometry_set_t *set) {
     if (!set || !set->geometry) return;
     if (g_cafeglsl_state.available) {
         g_cafeglsl_state.free_vertex_shader(set->vertex);
@@ -490,3 +499,77 @@ void gx2gl_cafeglsl_free_geometry_set(gx2gl_cafeglsl_geometry_set_t *set) {
 }
 
 #endif
+
+/* ---- the public functions: the SD card cache in front of CafeGLSL ---- */
+
+GX2VertexShader *gx2gl_cafeglsl_compile_vertex_shader(const char *shader_source,
+                                                      char *info_log_out,
+                                                      int info_log_max_length,
+                                                      gx2gl_cafeglsl_flag_t flags) {
+    if (!gx2gl_cafeglsl_init()) return NULL;
+    gx2gl_shader_cache_key_t key = gx2gl_shader_cache_key(
+        GX2GL_SHADER_CACHE_VERTEX, (uint32_t)flags, raw_compiler_version(), shader_source,
+        NULL, NULL);
+    GX2VertexShader *shader = gx2gl_shader_cache_load_vertex(key);
+    if (shader) return shader;
+    shader = raw_compile_vertex_shader(shader_source, info_log_out, info_log_max_length, flags);
+    if (shader) gx2gl_shader_cache_store_vertex(key, shader);
+    return shader;
+}
+
+GX2PixelShader *gx2gl_cafeglsl_compile_pixel_shader(const char *shader_source,
+                                                    char *info_log_out,
+                                                    int info_log_max_length,
+                                                    gx2gl_cafeglsl_flag_t flags) {
+    if (!gx2gl_cafeglsl_init()) return NULL;
+    gx2gl_shader_cache_key_t key = gx2gl_shader_cache_key(
+        GX2GL_SHADER_CACHE_PIXEL, (uint32_t)flags, raw_compiler_version(), shader_source,
+        NULL, NULL);
+    GX2PixelShader *shader = gx2gl_shader_cache_load_pixel(key);
+    if (shader) return shader;
+    shader = raw_compile_pixel_shader(shader_source, info_log_out, info_log_max_length, flags);
+    if (shader) gx2gl_shader_cache_store_pixel(key, shader);
+    return shader;
+}
+
+bool gx2gl_cafeglsl_compile_geometry_set(const char *vertex_source,
+                                         const char *geometry_source,
+                                         const char *pixel_source,
+                                         gx2gl_cafeglsl_geometry_set_t *out,
+                                         char *info_log_out,
+                                         int info_log_max_length,
+                                         gx2gl_cafeglsl_flag_t flags) {
+    if (!out) return false;
+    if (gx2gl_cafeglsl_supports_geometry_shaders() && gx2gl_cafeglsl_init()) {
+        gx2gl_shader_cache_key_t key = gx2gl_shader_cache_key(
+            GX2GL_SHADER_CACHE_GEOMETRY_SET, (uint32_t)flags, raw_compiler_version(),
+            vertex_source, geometry_source, pixel_source);
+        if (gx2gl_shader_cache_load_geometry_set(key, out)) return true;
+        if (!raw_compile_geometry_set(vertex_source, geometry_source, pixel_source, out,
+                                      info_log_out, info_log_max_length, flags))
+            return false;
+        gx2gl_shader_cache_store_geometry_set(key, out);
+        return true;
+    }
+    return raw_compile_geometry_set(vertex_source, geometry_source, pixel_source, out,
+                                    info_log_out, info_log_max_length, flags);
+}
+
+void gx2gl_cafeglsl_free_vertex_shader(GX2VertexShader *shader) {
+    if (!gx2gl_shader_cache_free_vertex(shader)) raw_free_vertex_shader(shader);
+}
+
+void gx2gl_cafeglsl_free_pixel_shader(GX2PixelShader *shader) {
+    if (!gx2gl_shader_cache_free_pixel(shader)) raw_free_pixel_shader(shader);
+}
+
+void gx2gl_cafeglsl_free_geometry_set(gx2gl_cafeglsl_geometry_set_t *set) {
+    if (!set || !set->geometry) return;
+    if (gx2gl_shader_cache_free_geometry(set->geometry)) {
+        gx2gl_shader_cache_free_vertex(set->vertex);
+        gx2gl_shader_cache_free_pixel(set->pixel);
+        *set = (gx2gl_cafeglsl_geometry_set_t){NULL, NULL, NULL};
+        return;
+    }
+    raw_free_geometry_set(set);
+}
