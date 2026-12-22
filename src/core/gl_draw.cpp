@@ -230,6 +230,7 @@ static bool prepare_indices(GLsizei count, const GLvoid *indices,
   if (!validate_mapped_buffers(element_buffer)) return false;
 
   buffer_data = gl_buffer_get_data(element_buffer);
+  gl_buffer_mark_draw_use(element_buffer);
   if (!buffer_data && byte_count > 0) {
     _gl_set_error(GL_INVALID_OPERATION);
     return false;
@@ -285,6 +286,7 @@ static bool validate_index_request(GLsizei count, const GLvoid *indices,
   if (!validate_mapped_buffers(element_buffer)) return false;
 
   buffer_data = gl_buffer_get_data(element_buffer);
+  gl_buffer_mark_draw_use(element_buffer);
   if (!buffer_data && byte_count > 0) {
     _gl_set_error(GL_INVALID_OPERATION);
     return false;

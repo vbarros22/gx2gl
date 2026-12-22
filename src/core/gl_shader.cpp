@@ -3019,6 +3019,7 @@ void gl_bind_program_fetch_shader(void) {
     }
 
     gx2r = gl_buffer_get_gx2r_buffer(state.buffer);
+    gl_buffer_mark_draw_use(state.buffer);
     if (!gx2r || !gx2r->buffer) {
       WiiU_Log("gx2gl: attribute %u (%s) references invalid buffer %u; skipping.", slot,
                reflection->name ? reflection->name : "<unnamed>", state.buffer);
@@ -3525,6 +3526,12 @@ GLboolean gl_bound_program_has_geometry_shader(void) {
                  g_programs[prog_id].geometry_set.geometry
              ? GL_TRUE
              : GL_FALSE;
+}
+
+/* Someone else (a gx2gl surface operation) set shaders and the shader
+ * mode: set them again before the next draw. */
+void gl_shader_forget_bound_mode(void) {
+  g_shader_mode_valid = false;
 }
 
 void gl_shader_init(void) {
@@ -4816,6 +4823,20 @@ static void update_private_fragment_uniform(GLProgram *prog) {
 
 }
 
+/* CB_SHADER_CONTROL's low bits enable render targets 0-7. CafeGLSL sets
+ * it to 3 (targets 0 and 1) for any shader with two or more color outputs,
+ * so a third output (LearnOpenGL's G-buffers: position, normal, albedo)
+ * was never written. Enable every target the shader exports to
+ * (cb_shader_mask has four bits per target). */
+static void enable_exported_render_targets(GX2PixelShader *ps) {
+  uint32_t targets = 0;
+  for (uint32_t i = 0; i < 8; ++i) {
+    if ((ps->regs.cb_shader_mask >> (4u * i)) & 0xFu) targets |= 1u << i;
+  }
+  if (!targets) targets = 1u;
+  ps->regs.cb_shader_control = (ps->regs.cb_shader_control & ~0xFFu) | targets;
+}
+
 void gl_bind_shaders(void) {
   if (!g_gl_context) return;
   GLuint prog_id = g_gl_context->bound_program;
@@ -4847,7 +4868,10 @@ void gl_bind_shaders(void) {
     g_shader_mode_valid = true;
   }
   if (prog->group->vertexShader) GX2SetVertexShader(prog->group->vertexShader);
-  if (prog->group->pixelShader) GX2SetPixelShader(prog->group->pixelShader);
+  if (prog->group->pixelShader) {
+    enable_exported_render_targets(prog->group->pixelShader);
+    GX2SetPixelShader(prog->group->pixelShader);
+  }
   if (prog->geometry_set.geometry) bind_program_geometry_stage(prog);
   if (shader_mode == GX2_SHADER_MODE_UNIFORM_BLOCK ||
       shader_mode == GX2_SHADER_MODE_GEOMETRY_SHADER) {

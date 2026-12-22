@@ -31,6 +31,13 @@ void GX2ConvertDepthBufferToTextureSurface(GX2DepthBuffer *src, GX2Surface *dst,
 #include <stdlib.h>
 #include <math.h>
 #include "gl_stats.h" /* times GX2DrawDone() */
+#include "gl_shader.h"
+#include "gx2gl_cafeglsl.h"
+#include <gx2/draw.h>
+#include <gx2/shaders.h>
+#include <gx2/sampler.h>
+#include <gx2/texture.h>
+#include <gx2/utils.h>
 
 #ifndef GL_TEXTURE_CUBE_MAP_POSITIVE_X
 #define GL_TEXTURE_CUBE_MAP_POSITIVE_X 0x8515
@@ -995,11 +1002,15 @@ static bool get_renderbuffer_format_info(GLenum internalformat, GX2SurfaceFormat
         *gx2_format = GX2_SURFACE_FORMAT_FLOAT_R32_G32_B32_A32;
         *surface_use = (GX2SurfaceUse)(GX2_SURFACE_USE_TEXTURE | GX2_SURFACE_USE_COLOR_BUFFER);
         *is_depth = false; return true;
-    case GL_DEPTH_COMPONENT: case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24:
     case GL_DEPTH_COMPONENT32: case GL_DEPTH_COMPONENT32F:
         *gx2_format = GX2_SURFACE_FORMAT_FLOAT_R32;
         *surface_use = (GX2SurfaceUse)(GX2_SURFACE_USE_TEXTURE | GX2_SURFACE_USE_DEPTH_BUFFER);
         *is_depth = true; return true;
+    /* 24-bit depth, as desktop drivers give, and the same format as the
+     * default framebuffer's depth (default_depth_stencil_like()), so
+     * glBlitFramebuffer can copy depth between them, which deferred
+     * renderers do every frame (LearnOpenGL's 8.1.deferred_shading). */
+    case GL_DEPTH_COMPONENT: case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24:
     case GL_DEPTH_STENCIL: case GL_DEPTH24_STENCIL8:
         *gx2_format = GX2_SURFACE_FORMAT_UNORM_R24_X8;
         *surface_use = (GX2SurfaceUse)(GX2_SURFACE_USE_TEXTURE | GX2_SURFACE_USE_DEPTH_BUFFER);
@@ -3609,6 +3620,149 @@ static bool blit_sample_rules_match(const GX2Surface *source,
     return true;
 }
 
+/* Whole-surface depth blits between the default framebuffer and a
+ * framebuffer object of the same size and format (deferred renderers copy
+ * their G-buffer depth to the screen every frame), on the GPU: the source
+ * depth buffer becomes a texture (GX2ConvertDepthBufferToTextureSurface),
+ * and a full-screen triangle writes it as gl_FragDepth. The default
+ * framebuffer's rows are stored upside down from a framebuffer object's
+ * (see g_blit_flip_source), so the shader reads row height-1-y. Copying
+ * through the CPU took 1 to 2.5 seconds at 1080p, and GX2CopySurfaceEx one
+ * row at a time hung. */
+static const char *kDepthCopyVertexShader =
+    "#version 330 core\n"
+    "void main() {\n"
+    "  gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0,\n"
+    "                     gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0);\n"
+    "}\n";
+static const char *kDepthCopyPixelShader =
+    "#version 330 core\n"
+    "uniform sampler2D depth_source;\n"
+    "out vec4 color;\n"
+    "void main() {\n"
+    "  ivec2 size = textureSize(depth_source, 0);\n"
+    "  ivec2 p = ivec2(gl_FragCoord.xy);\n"
+    "  gl_FragDepth = texelFetch(depth_source, ivec2(p.x, size.y - 1 - p.y), 0).r;\n"
+    "  color = vec4(0.0);\n"
+    "}\n";
+
+static struct {
+    bool tried;
+    GX2VertexShader *vs;
+    GX2PixelShader *ps;
+    GX2FetchShader fetch;
+    void *fetch_program;
+    GX2Surface texture_surface;
+} g_depth_copy;
+
+static bool depth_copy_ready(void) {
+    if (g_depth_copy.tried) return g_depth_copy.vs && g_depth_copy.ps && g_depth_copy.fetch_program;
+    g_depth_copy.tried = true;
+    char log[512];
+    log[0] = '\0';
+    g_depth_copy.vs = gx2gl_cafeglsl_compile_vertex_shader(kDepthCopyVertexShader, log,
+                                                           (int)sizeof(log),
+                                                           GX2GL_CAFEGLSL_FLAG_NONE);
+    g_depth_copy.ps = gx2gl_cafeglsl_compile_pixel_shader(kDepthCopyPixelShader, log,
+                                                          (int)sizeof(log),
+                                                          GX2GL_CAFEGLSL_FLAG_NONE);
+    uint32_t size = GX2CalcFetchShaderSizeEx(0, GX2_FETCH_SHADER_TESSELLATION_NONE,
+                                             GX2_TESSELLATION_MODE_DISCRETE);
+    g_depth_copy.fetch_program = gl_mem_alloc(GL_MEM_TYPE_MEM2, size, GX2_SHADER_PROGRAM_ALIGNMENT);
+    if (!g_depth_copy.vs || !g_depth_copy.ps || !g_depth_copy.fetch_program ||
+        g_depth_copy.ps->samplerVarCount < 1) {
+        printf("gx2gl: depth blits to the screen fall back to the CPU (%s)\n", log);
+        return false;
+    }
+    memset(g_depth_copy.fetch_program, 0, size);
+    GX2InitFetchShaderEx(&g_depth_copy.fetch, (uint8_t *)g_depth_copy.fetch_program, 0, NULL,
+                         GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
+    DCFlushRange(g_depth_copy.fetch_program, size);
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, g_depth_copy.fetch_program, size);
+    return true;
+}
+
+static bool blit_depth_flipped_fast(const GX2Surface *source, GX2Surface *destination,
+                                    bool flip_source, bool flip_destination,
+                                    GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
+                                    GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1) {
+    if (!source || !destination || !source->image || !destination->image ||
+        flip_source == flip_destination) return false;
+    if (source->format != destination->format || source->aa != GX2_AA_MODE1X ||
+        destination->aa != GX2_AA_MODE1X || source->width != destination->width ||
+        source->height != destination->height) return false;
+    if (srcX0 != 0 || srcY0 != 0 || dstX0 != 0 || dstY0 != 0 ||
+        srcX1 != (GLint)source->width || dstX1 != (GLint)source->width ||
+        srcY1 != (GLint)source->height || dstY1 != (GLint)source->height) return false;
+    if (!depth_copy_ready()) return false;
+
+    GX2Surface *texture_surface = &g_depth_copy.texture_surface;
+    if (!texture_surface->image || texture_surface->width != source->width ||
+        texture_surface->height != source->height ||
+        texture_surface->format != source->format) {
+        if (texture_surface->image) {
+            GX2DrawDone();
+            free_surface_storage(texture_surface);
+        }
+        if (!create_depth_target_surface(texture_surface, source, source->width,
+                                         source->height, false, GL_DEPTH24_STENCIL8)) {
+            memset(texture_surface, 0, sizeof(*texture_surface));
+            return false;
+        }
+    }
+
+    /* The destination is the depth buffer drawn to; the source becomes a
+     * texture. */
+    GX2DepthBuffer source_db, destination_db;
+    init_depth_buffer_from_surface(&source_db, source);
+    init_depth_buffer_from_surface(&destination_db, destination);
+    GX2ConvertDepthBufferToTextureSurface(&source_db, texture_surface, 0, 0);
+    GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, texture_surface->image,
+                  texture_surface->imageSize);
+
+    GX2Texture texture;
+    memset(&texture, 0, sizeof(texture));
+    texture.surface = *texture_surface;
+    texture.viewFirstMip = 0;
+    texture.viewNumMips = 1;
+    texture.viewFirstSlice = 0;
+    texture.viewNumSlices = 1;
+    texture.compMap = GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_0, GX2_SQ_SEL_0, GX2_SQ_SEL_1);
+    GX2InitTextureRegs(&texture);
+    GX2Sampler sampler;
+    GX2InitSampler(&sampler, GX2_TEX_CLAMP_MODE_CLAMP, GX2_TEX_XY_FILTER_MODE_POINT);
+
+    GX2SetShaderMode(g_depth_copy.vs->mode);
+    GX2SetFetchShader(&g_depth_copy.fetch);
+    GX2SetVertexShader(g_depth_copy.vs);
+    GX2SetPixelShader(g_depth_copy.ps);
+    uint32_t unit = g_depth_copy.ps->samplerVars[0].location;
+    GX2SetPixelTexture(&texture, unit);
+    GX2SetPixelSampler(&sampler, unit);
+    GX2SetDepthBuffer(&destination_db);
+    GX2SetTargetChannelMasks((GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0,
+                             (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0,
+                             (GX2ChannelMask)0, (GX2ChannelMask)0);
+    GX2SetColorControl(GX2_LOGIC_OP_COPY, 0, GX2_DISABLE, GX2_DISABLE);
+    GX2SetDepthStencilControl(GX2_TRUE, GX2_TRUE, GX2_COMPARE_FUNC_ALWAYS, GX2_FALSE,
+                              GX2_FALSE, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP,
+                              GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP,
+                              GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP,
+                              GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
+    GX2SetCullOnlyControl(GX2_FRONT_FACE_CCW, GX2_FALSE, GX2_FALSE);
+    GX2SetAlphaTest(GX2_FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
+    GX2SetViewport(0.0f, 0.0f, (float)destination->width, (float)destination->height,
+                   0.0f, 1.0f);
+    GX2SetScissor(0, 0, destination->width, destination->height);
+    GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 3, 0, 1);
+    GX2Invalidate(GX2_INVALIDATE_MODE_DEPTH_BUFFER, destination->image,
+                  destination->imageSize);
+
+    restore_context_after_surface_op();
+    gl_shader_forget_bound_mode();
+    return true;
+}
+
 /* Depth blits between two framebuffers whose depth textures have tiled
  * depth targets (setup_texture_depth_target()), over the whole of both:
  * a GPU surface copy instead of staging both through the CPU, which took
@@ -3748,6 +3902,14 @@ void _gl_BlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
     if (copy_depth && !copy_stencil &&
         blit_depth_targets_on_gpu(srcX0, srcY0, srcX1, srcY1,
                                   dstX0, dstY0, dstX1, dstY1)) {
+        copy_depth = false;
+    }
+    if (copy_depth && !copy_stencil &&
+        blit_depth_flipped_fast(&source_depth, &destination_depth,
+                               g_gl_context->bound_read_framebuffer == 0,
+                               g_gl_context->bound_framebuffer == 0,
+                               srcX0, srcY0, srcX1, srcY1,
+                               dstX0, dstY0, dstX1, dstY1)) {
         copy_depth = false;
     }
 
