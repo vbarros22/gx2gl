@@ -23,7 +23,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          run=$(gh api "repos/vbarros22/CafeGLSL/actions/runs?branch=geometry-shaders&status=success&per_page=1" --jq '.workflow_runs[0].id')
+          run=$(gh api "repos/vbarros22/CafeGLSL/actions/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].id')
           gh run download "$run" -R vbarros22/CafeGLSL -n cafeglsl-linux-x86_64 -D cafeglsl
           find cafeglsl -type f | head -20
           chmod +x $(find cafeglsl -name glslcompiler -type f)
