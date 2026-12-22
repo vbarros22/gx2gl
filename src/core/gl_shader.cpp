@@ -3528,6 +3528,12 @@ GLboolean gl_bound_program_has_geometry_shader(void) {
              : GL_FALSE;
 }
 
+/* Someone else (a gx2gl surface operation) set shaders and the shader
+ * mode: set them again before the next draw. */
+void gl_shader_forget_bound_mode(void) {
+  g_shader_mode_valid = false;
+}
+
 void gl_shader_init(void) {
   memset(g_shaders, 0, sizeof(g_shaders));
   memset(g_programs, 0, sizeof(g_programs));
