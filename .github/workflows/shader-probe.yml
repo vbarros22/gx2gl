@@ -3,16 +3,16 @@
 name: Shader probe
 
 on:
-  workflow_dispatch:
-    inputs:
-      shaders:
-        description: "Pairs of vertex:fragment paths in vbarros22/LearnOpenGL (wiiu branch), space separated"
-        required: true
+  push:
+    branches: [shader-probe]
 
 jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: probe
       - uses: actions/checkout@v4
         with:
           repository: vbarros22/LearnOpenGL
@@ -32,7 +32,7 @@ jobs:
           glslc=$(find "$PWD/cafeglsl" -name glslcompiler -type f | head -1)
           export LD_LIBRARY_PATH="$(dirname "$glslc"):$(dirname "$glslc")/../lib"
           cd lgl
-          for pair in ${{ inputs.shaders }}; do
+          for pair in $(cat "$GITHUB_WORKSPACE/probe/shaders.txt"); do
             vs=${pair%%:*}; fs=${pair##*:}
             echo "=================== $vs + $fs"
             "$glslc" -v --uniform-mode block -vs "$vs" -ps "$fs" -o /tmp/out.gsh || echo "FAILED $?"
