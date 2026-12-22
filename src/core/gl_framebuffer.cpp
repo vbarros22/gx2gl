@@ -3613,67 +3613,50 @@ static bool blit_sample_rules_match(const GX2Surface *source,
     return true;
 }
 
-/* Depth blits to or from the default framebuffer, unscaled, between depth
- * buffers of the same format: a GPU copy one row at a time, since the
- * default framebuffer's rows are stored upside down from a framebuffer
- * object's (see g_blit_flip_source). The CPU path took about a second per
- * 1080p blit. The rectangles stay allocated: queued copies may still read
- * them. */
-static bool blit_depth_rows_on_gpu(const GX2Surface *source, GX2Surface *destination,
-                                   bool flip_source, bool flip_destination,
-                                   GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
-                                   GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1) {
-    static GX2Rect *rects;
-    static GX2Point *points;
-    static uint32_t capacity;
-
+/* Whole-surface depth blits between the default framebuffer and a
+ * framebuffer object of the same size and format (deferred renderers copy
+ * their G-buffer depth to the screen every frame). The default
+ * framebuffer's rows are stored upside down from a framebuffer object's
+ * (see g_blit_flip_source), so: a GPU copy to linear memory, the rows
+ * reversed with memcpy, a GPU copy back. The general CPU path, a texel at
+ * a time, took about a second at 1080p. */
+static bool blit_depth_flipped_fast(const GX2Surface *source, GX2Surface *destination,
+                                    bool flip_source, bool flip_destination,
+                                    GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
+                                    GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1) {
     if (!source || !destination || !source->image || !destination->image ||
         flip_source == flip_destination) return false;
     if (source->format != destination->format || source->aa != GX2_AA_MODE1X ||
-        destination->aa != GX2_AA_MODE1X) return false;
-    if (srcX1 <= srcX0 || srcY1 <= srcY0 || dstX1 <= dstX0 || dstY1 <= dstY0 ||
-        srcX1 - srcX0 != dstX1 - dstX0 || srcY1 - srcY0 != dstY1 - dstY0) return false;
-    if (srcX0 < 0 || srcY0 < 0 || dstX0 < 0 || dstY0 < 0 ||
-        srcX1 > (GLint)source->width || srcY1 > (GLint)source->height ||
-        dstX1 > (GLint)destination->width || dstY1 > (GLint)destination->height)
-        return false;
+        destination->aa != GX2_AA_MODE1X || source->width != destination->width ||
+        source->height != destination->height) return false;
+    if (srcX0 != 0 || srcY0 != 0 || dstX0 != 0 || dstY0 != 0 ||
+        srcX1 != (GLint)source->width || dstX1 != (GLint)source->width ||
+        srcY1 != (GLint)source->height || dstY1 != (GLint)source->height) return false;
 
-    uint32_t rows = (uint32_t)(srcY1 - srcY0);
-    if (rows > capacity) {
-        GX2Rect *new_rects = (GX2Rect *)malloc(rows * sizeof(GX2Rect));
-        GX2Point *new_points = (GX2Point *)malloc(rows * sizeof(GX2Point));
-        if (!new_rects || !new_points) {
-            free(new_rects);
-            free(new_points);
-            return false;
-        }
-        if (rects) GX2DrawDone();
-        free(rects);
-        free(points);
-        rects = new_rects;
-        points = new_points;
-        capacity = rows;
+    uint32_t bytes = surface_bytes_per_pixel(source->format);
+    if (bytes == 0) return false;
+
+    GX2Surface staged;
+    memset(&staged, 0, sizeof(staged));
+    if (!stage_surface_for_cpu_access(source, 0, true, &staged)) return false;
+
+    size_t row_bytes = (size_t)staged.pitch * bytes;
+    uint8_t *row = (uint8_t *)malloc(row_bytes);
+    if (!row) {
+        free_surface_storage(&staged);
+        return false;
     }
-    for (uint32_t i = 0; i < rows; ++i) {
-        GLint sy = srcY0 + (GLint)i;
-        GLint dy = dstY0 + (GLint)i;
-        if (flip_source) sy = (GLint)source->height - 1 - sy;
-        if (flip_destination) dy = (GLint)destination->height - 1 - dy;
-        rects[i].left = srcX0;
-        rects[i].right = srcX1;
-        rects[i].top = sy;
-        rects[i].bottom = sy + 1;
-        points[i].x = dstX0;
-        points[i].y = dy;
+    uint8_t *image = (uint8_t *)staged.image;
+    for (uint32_t top = 0, bottom = staged.height - 1u; top < bottom; ++top, --bottom) {
+        memcpy(row, image + top * row_bytes, row_bytes);
+        memcpy(image + top * row_bytes, image + bottom * row_bytes, row_bytes);
+        memcpy(image + bottom * row_bytes, row, row_bytes);
     }
-    DCFlushRange(rects, rows * sizeof(GX2Rect));
-    DCFlushRange(points, rows * sizeof(GX2Point));
-    GX2Invalidate(GX2_INVALIDATE_MODE_DEPTH_BUFFER, source->image, source->imageSize);
-    GX2CopySurfaceEx(source, 0, 0, destination, 0, 0, rows, rects, points);
-    GX2Invalidate(GX2_INVALIDATE_MODE_DEPTH_BUFFER, destination->image,
-                  destination->imageSize);
-    restore_context_after_surface_op();
-    return true;
+    free(row);
+
+    bool ok = upload_cpu_staging_surface(&staged, destination, true);
+    free_surface_storage(&staged);
+    return ok;
 }
 
 /* Depth blits between two framebuffers whose depth textures have tiled
@@ -3818,7 +3801,7 @@ void _gl_BlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
         copy_depth = false;
     }
     if (copy_depth && !copy_stencil &&
-        blit_depth_rows_on_gpu(&source_depth, &destination_depth,
+        blit_depth_flipped_fast(&source_depth, &destination_depth,
                                g_gl_context->bound_read_framebuffer == 0,
                                g_gl_context->bound_framebuffer == 0,
                                srcX0, srcY0, srcX1, srcY1,
