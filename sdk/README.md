@@ -8,6 +8,8 @@ for Wii U homebrew, with geometry shader support.
 - `template/`: a minimal app with a geometry shader; build it with
   `cmake -S template -B build -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/WiiU.cmake`
 - `docs/geometry-shaders.md`: how to use geometry shaders and what works
+- `docs/compatibility.md`: what has been tested on a console, and the results
+- `docs/gl_layer.md`: layered rendering, which isn't implemented yet
 
 Needs devkitPro with the Wii U toolchain (wut) and CMake.
 
