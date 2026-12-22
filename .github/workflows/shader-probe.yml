@@ -1,0 +1,41 @@
+# Compiles shaders with CafeGLSL's desktop compiler and prints the R600
+# disassembly, to check what a shader exports without a console.
+name: Shader probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      shaders:
+        description: "Pairs of vertex:fragment paths in vbarros22/LearnOpenGL (wiiu branch), space separated"
+        required: true
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: vbarros22/LearnOpenGL
+          ref: wiiu
+          path: lgl
+          sparse-checkout: src
+      - name: Get CafeGLSL's Linux compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh api "repos/vbarros22/CafeGLSL/actions/runs?branch=geometry-shaders&status=success&per_page=1" --jq '.workflow_runs[0].id')
+          gh run download "$run" -R vbarros22/CafeGLSL -n cafeglsl-linux-x86_64 -D cafeglsl
+          find cafeglsl -type f | head -20
+          chmod +x $(find cafeglsl -name glslcompiler -type f)
+      - name: Compile
+        run: |
+          glslc=$(find "$PWD/cafeglsl" -name glslcompiler -type f | head -1)
+          export LD_LIBRARY_PATH="$(dirname "$glslc"):$(dirname "$glslc")/../lib"
+          cd lgl
+          for pair in ${{ inputs.shaders }}; do
+            vs=${pair%%:*}; fs=${pair##*:}
+            echo "=================== $vs + $fs"
+            "$glslc" -v --uniform-mode block -vs "$vs" -ps "$fs" -o /tmp/out.gsh || echo "FAILED $?"
+            od -A d -t x4 /tmp/out.gsh | head -400 > /tmp/out.hex || true
+            base64 -w0 /tmp/out.gsh; echo
+          done
