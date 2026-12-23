@@ -4154,6 +4154,11 @@ static int32_t DecodeRgtcComponent(const uint8_t Block[8],
   return Palette[(Indices >> (3u * Index)) & 7u];
 }
 
+static bool upload_compressed_texture_region(
+    GLTexture *tex, GLint level, GLint xoffset, GLint yoffset, GLint slice,
+    GLsizei width, GLsizei height, const TextureFormatInfo *info,
+    const GLvoid *data);
+
 static bool UploadRgtcRegion(GLTexture *Texture, GLint Level,
                              GLint XOffset, GLint YOffset, GLint Slice,
                              GLsizei Width, GLsizei Height, GLsizei Depth,
@@ -4169,13 +4174,22 @@ static bool UploadRgtcRegion(GLTexture *Texture, GLint Level,
       XOffset + Width > Layout.width ||
       YOffset + Height > Layout.height ||
       Slice + Depth > Layout.depth) return false;
-  uint8_t *Destination = get_texture_level_ptr(Texture, (uint32_t)Level);
-  if (!Destination) return false;
+  /* The texture is tiled (compressed textures are): encode the blocks of
+   * each slice into a buffer and let upload_compressed_texture_region()
+   * tile them. Writing them in place, with linear offsets, wrote past the
+   * end of the tiled levels and corrupted the heap. */
+  const uint32_t BlocksW = ((uint32_t)Width + 3u) / 4u;
+  const uint32_t BlocksH = ((uint32_t)Height + 3u) / 4u;
+  uint8_t *Encoded = (uint8_t *)malloc((size_t)BlocksW * BlocksH * Info->block_bytes);
+  if (!Encoded) return false;
   uint32_t SourceRowBytes;
   uint32_t SourceImageBytes;
   size_t SourceOffset;
   if (!get_unpack_layout(Info, Width, Height, &SourceRowBytes,
-                         &SourceImageBytes, &SourceOffset)) return false;
+                         &SourceImageBytes, &SourceOffset)) {
+    free(Encoded);
+    return false;
+  }
   const uint8_t *Source = (const uint8_t *)Pixels + SourceOffset;
   const bool Signed = IsSignedRgtcTextureFormat(Info->internal_format);
   const uint32_t Channels = RgtcTextureChannels(Info->internal_format);
@@ -4187,7 +4201,6 @@ static bool UploadRgtcRegion(GLTexture *Texture, GLint Level,
   Convert.dst_bytes_per_texel = Channels;
   Convert.bytes_per_component = 1;
   for (GLsizei Z = 0; Z < Depth; ++Z) {
-    uint8_t *SliceData = Destination + (size_t)(Slice + Z) * Layout.slice_size;
     const uint8_t *SourceImage = Source + (size_t)Z * SourceImageBytes;
     for (GLsizei BlockY = 0; BlockY < (Height + 3) / 4; ++BlockY) {
       for (GLsizei BlockX = 0; BlockX < (Width + 3) / 4; ++BlockX) {
@@ -4202,8 +4215,10 @@ static bool UploadRgtcRegion(GLTexture *Texture, GLint Level,
           const uint8_t *Input = SourceImage +
               (size_t)ClampedY * SourceRowBytes +
               (size_t)StartX * Info->src_bytes_per_texel;
-          if (!copy_texture_row(Converted, Input, ValidCount, &Convert))
+          if (!copy_texture_row(Converted, Input, ValidCount, &Convert)) {
+            free(Encoded);
             return false;
+          }
           for (int Column = 0; Column < 4; ++Column) {
             const uint32_t X = (uint32_t)Column < ValidCount ?
                 (uint32_t)Column : ValidCount - 1u;
@@ -4215,17 +4230,19 @@ static bool UploadRgtcRegion(GLTexture *Texture, GLint Level,
             }
           }
         }
-        const uint32_t DestinationX = (uint32_t)XOffset / 4u + (uint32_t)BlockX;
-        const uint32_t DestinationY = (uint32_t)YOffset / 4u + (uint32_t)BlockY;
-        uint8_t *Block = SliceData +
-            ((size_t)DestinationY * Layout.pitch + DestinationX) * Info->block_bytes;
+        uint8_t *Block = Encoded +
+            ((size_t)BlockY * BlocksW + (size_t)BlockX) * Info->block_bytes;
         for (uint32_t Component = 0; Component < Channels; ++Component)
           EncodeRgtcBlock(Block + Component * 8u, Samples[Component], Signed);
       }
     }
+    if (!upload_compressed_texture_region(Texture, Level, XOffset, YOffset, Slice + Z,
+                                          Width, Height, Info, Encoded)) {
+      free(Encoded);
+      return false;
+    }
   }
-  DCFlushRange(Destination, Layout.image_size);
-  GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, Destination, Layout.image_size);
+  free(Encoded);
   return true;
 }
 
@@ -4250,6 +4267,9 @@ static bool upload_texture_level_impl(GLTexture *tex, GLint level, GLsizei width
   if (IsRgtcTextureFormat(info->internal_format))
     return UploadRgtcRegion(tex, level, 0, 0, 0,
                             width, height, depth, info, pixels);
+  /* Other compressed textures are tiled: only compressed data goes in
+   * (upload_compressed_texture_region()). */
+  if (info->compressed) return false;
   if (!calc_level_layout(tex->target, tex->gx2_texture.surface.format,
                          tex->width, tex->height, tex->depth, (uint32_t)level,
                          &layout)) {
@@ -4317,6 +4337,7 @@ static bool upload_texture_sub_region(GLTexture *tex, GLint level,
   if (IsRgtcTextureFormat(info->internal_format))
     return UploadRgtcRegion(tex, level, xoffset, yoffset, zoffset,
                             width, height, depth, info, pixels);
+  if (info->compressed) return false;
   if (!calc_level_layout(tex->target, tex->gx2_texture.surface.format,
                          tex->width, tex->height, tex->depth, (uint32_t)level,
                          &layout)) {
