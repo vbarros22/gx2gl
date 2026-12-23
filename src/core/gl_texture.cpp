@@ -1852,7 +1852,12 @@ static bool rebuild_texture_storage_impl(GLTexture *tex, GLsizei width,
   new_texture.surface.mipLevels = mip_levels;
   new_texture.surface.format = info.gx2_format;
   new_texture.surface.use = info.surface_use;
-  new_texture.surface.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
+  /* The GPU can't sample block-compressed (BC) textures stored linearly:
+   * it hangs (Mesa's r600 driver also always tiles them). Compressed
+   * textures are tiled and uploaded through a linear copy
+   * (upload_compressed_texture_region()). */
+  new_texture.surface.tileMode =
+      info.compressed ? GX2_TILE_MODE_DEFAULT : GX2_TILE_MODE_LINEAR_ALIGNED;
   new_texture.viewFirstMip = 0;
   new_texture.viewNumMips = mip_levels;
   new_texture.viewFirstSlice = 0;
@@ -1915,7 +1920,23 @@ static bool rebuild_texture_storage_impl(GLTexture *tex, GLsizei width,
                 tex->width == width && tex->height == height &&
                 tex->depth == depth;
 
-  if (preserve_existing && same_layout) {
+  if (preserve_existing && same_layout && info.compressed) {
+    /* Tiled: keep the old contents only when the whole layout matches. */
+    if (old_texture.surface.mipLevels == new_texture.surface.mipLevels &&
+        old_texture.surface.image && new_texture.surface.image &&
+        old_texture.surface.imageSize == new_texture.surface.imageSize &&
+        old_texture.surface.mipmapSize == new_texture.surface.mipmapSize) {
+      memcpy(new_texture.surface.image, old_texture.surface.image,
+             new_texture.surface.imageSize);
+      if (new_texture.surface.mipmapSize && old_texture.surface.mipmaps &&
+          new_texture.surface.mipmaps)
+        memcpy(new_texture.surface.mipmaps, old_texture.surface.mipmaps,
+               new_texture.surface.mipmapSize);
+      DCFlushRange(new_texture.surface.image, new_texture.surface.imageSize);
+      if (new_texture.surface.mipmapSize && new_texture.surface.mipmaps)
+        DCFlushRange(new_texture.surface.mipmaps, new_texture.surface.mipmapSize);
+    }
+  } else if (preserve_existing && same_layout) {
     preserve_levels = min_u32(old_texture.surface.mipLevels,
                               new_texture.surface.mipLevels);
     for (uint32_t level = 0; level < preserve_levels; ++level) {
@@ -4339,16 +4360,27 @@ static bool upload_texture_sub_region(GLTexture *tex, GLint level,
   return true;
 }
 
+extern "C" uint32_t g_gl_surface_op_count;
+
+/* GX2CopySurface sets its own GPU state: put gx2gl's back before the next
+ * draw (as restore_context_after_surface_op() in gl_framebuffer.cpp). */
+static void restore_context_after_texture_copy(void) {
+  GX2ContextState *state = WHBGfxGetTVContextState();
+  ++g_gl_surface_op_count;
+  if (!state) state = WHBGfxGetDRCContextState();
+  if (state) GX2SetContextState(state);
+  if (g_gl_context) g_gl_context->dirty_flags = 0xFFFFFFFFu;
+  gl_shader_forget_bound_mode();
+}
+
 static bool upload_compressed_texture_region(
     GLTexture *tex, GLint level, GLint xoffset, GLint yoffset, GLint slice,
     GLsizei width, GLsizei height, const TextureFormatInfo *info,
     const GLvoid *data) {
   TextureLevelLayout layout;
-  uint8_t *dst_level;
   uint32_t src_blocks_w;
   uint32_t src_blocks_h;
   uint32_t src_row_bytes;
-  uint32_t dst_row_bytes;
 
   if (!tex || !info || !info->compressed || width < 0 || height < 0 ||
       xoffset < 0 || yoffset < 0 || slice < 0) {
@@ -4365,31 +4397,68 @@ static bool upload_compressed_texture_region(
           (uint32_t)layout.width ||
       (uint64_t)(uint32_t)yoffset + (uint32_t)height >
           (uint32_t)layout.height ||
-      (uint32_t)slice >= (uint32_t)layout.depth) {
+      (uint32_t)slice >= (uint32_t)layout.depth ||
+      (uint32_t)level >= tex->gx2_texture.surface.mipLevels) {
     return false;
   }
 
-  dst_level = get_texture_level_ptr(tex, (uint32_t)level);
-  if (!dst_level) {
+  /* The texture is tiled (see rebuild_texture_storage_impl()): write the
+   * blocks into a linear copy of the level, then let the GPU tile it. A
+   * partial update starts from the level's current contents. */
+  const GX2Surface *texture_surface = &tex->gx2_texture.surface;
+  const uint32_t level_width =
+      texture_surface->width >> level ? texture_surface->width >> level : 1u;
+  const uint32_t level_height =
+      texture_surface->height >> level ? texture_surface->height >> level : 1u;
+  const bool whole_level = xoffset == 0 && yoffset == 0 &&
+                           (uint32_t)width == level_width &&
+                           (uint32_t)height == level_height;
+  GX2Surface staging;
+  memset(&staging, 0, sizeof(staging));
+  staging.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+  staging.width = level_width;
+  staging.height = level_height;
+  staging.depth = 1;
+  staging.mipLevels = 1;
+  staging.format = texture_surface->format;
+  staging.aa = GX2_AA_MODE1X;
+  staging.use = GX2_SURFACE_USE_TEXTURE;
+  staging.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
+  GX2CalcSurfaceSizeAndAlignment(&staging);
+  staging.image = gl_mem_alloc(GL_MEM_TYPE_MEM2, staging.imageSize,
+                               staging.alignment > 64 ? staging.alignment : 64);
+  if (!staging.image) {
     return false;
   }
+  if (!whole_level) {
+    GX2CopySurface(texture_surface, (uint32_t)level, (uint32_t)slice, &staging, 0, 0);
+    GX2DrawDone();
+    DCInvalidateRange(staging.image, staging.imageSize);
+  }
 
+  /* A linear BC surface's pitch counts texels; a row of blocks covers 4. */
   src_blocks_w = ((uint32_t)width + 3u) / 4u;
   src_blocks_h = ((uint32_t)height + 3u) / 4u;
   src_row_bytes = src_blocks_w * info->block_bytes;
-  dst_row_bytes = layout.pitch * info->block_bytes;
-
+  const uint32_t dst_row_bytes = ((staging.pitch + 3u) / 4u) * info->block_bytes;
   for (uint32_t row = 0; row < src_blocks_h; ++row) {
-    uint8_t *dst = dst_level + (uint32_t)slice * layout.slice_size +
+    uint8_t *dst = (uint8_t *)staging.image +
                    ((uint32_t)yoffset / 4u + row) * dst_row_bytes +
                    ((uint32_t)xoffset / 4u) * info->block_bytes;
     const uint8_t *src = (const uint8_t *)data + row * src_row_bytes;
     memcpy(dst, src, src_row_bytes);
   }
+  DCFlushRange(staging.image, staging.imageSize);
+  GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, staging.image, staging.imageSize);
 
-  DCFlushRange(dst_level, layout.image_size);
-  GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, dst_level,
-                layout.image_size);
+  GX2CopySurface(&staging, 0, 0, (GX2Surface *)texture_surface, (uint32_t)level,
+                 (uint32_t)slice);
+  GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE,
+                level == 0 ? texture_surface->image : texture_surface->mipmaps,
+                level == 0 ? texture_surface->imageSize : texture_surface->mipmapSize);
+  /* The staging memory goes back once the GPU has copied it. */
+  gl_mem_free_deferred(GL_MEM_TYPE_MEM2, staging.image);
+  restore_context_after_texture_copy();
   return true;
 }
 
