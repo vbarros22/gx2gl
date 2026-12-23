@@ -116,9 +116,10 @@ Where each feature was checked: [docs/compatibility.md](docs/compatibility.md).
   into one layer. [docs/gl_layer.md](docs/gl_layer.md) describes a way to add
   it.
 - **Transform feedback with a geometry shader.**
-- **Shader compile hitches:** shaders compile on the console the first time
-  they're used, which can take tenths of a second each. A game that compiles
-  shaders while playing stutters then.
+- **Shader compile hitches, the first time:** shaders compile on the console
+  the first time they're used, a few tenths of a second each. gx2gl keeps
+  them in `sd:/wiiu/gx2gl/shadercache/<title id>/` and reads them from there
+  afterwards (`<gx2gl/shader_cache.h>` moves or disables the cache).
 - Performance is what a 2012 GPU at 1080p gives: the LearnOpenGL deferred
   shading example (32 lights per pixel) runs at about 7 fps, Quake II and
   Taisei run at full speed.
