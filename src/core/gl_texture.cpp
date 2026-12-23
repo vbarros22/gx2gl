@@ -4436,11 +4436,19 @@ static bool upload_compressed_texture_region(
     DCInvalidateRange(staging.image, staging.imageSize);
   }
 
-  /* A linear BC surface's pitch counts texels; a row of blocks covers 4. */
   src_blocks_w = ((uint32_t)width + 3u) / 4u;
   src_blocks_h = ((uint32_t)height + 3u) / 4u;
   src_row_bytes = src_blocks_w * info->block_bytes;
-  const uint32_t dst_row_bytes = ((staging.pitch + 3u) / 4u) * info->block_bytes;
+  /* GX2 gives a BC surface's pitch in 4x4 blocks. Check that every row
+   * fits before writing: a wrong pitch here overwrote the heap. */
+  const uint32_t dst_row_bytes = staging.pitch * info->block_bytes;
+  const uint32_t level_block_rows = (level_height + 3u) / 4u;
+  if (dst_row_bytes < ((uint32_t)xoffset / 4u) * info->block_bytes + src_row_bytes ||
+      (uint64_t)dst_row_bytes * level_block_rows > staging.imageSize ||
+      (uint32_t)yoffset / 4u + src_blocks_h > level_block_rows) {
+    gl_mem_free(GL_MEM_TYPE_MEM2, staging.image);
+    return false;
+  }
   for (uint32_t row = 0; row < src_blocks_h; ++row) {
     uint8_t *dst = (uint8_t *)staging.image +
                    ((uint32_t)yoffset / 4u + row) * dst_row_bytes +
