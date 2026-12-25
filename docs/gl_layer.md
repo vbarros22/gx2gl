@@ -65,7 +65,7 @@ that draws each face itself pays anyway.
 ## How to test
 
 LearnOpenGL's `3.2.1.point_shadows` in the Wii U port
-(github.com/vbarros22/LearnOpenGL, branch `wiiu`):
+(github.com/vbarros22/LearnOpenGL-wiiu, branch `wiiu`):
 
 - **Shadows off:** a wooden room with cubes, which is right already.
 - **Shadows on:** the same with the cubes' shadows on the walls. Today it

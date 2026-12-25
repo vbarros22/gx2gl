@@ -17,9 +17,9 @@ conformant OpenGL implementation. See [what works](#what-works) and
 
 | Project | What it shows |
 |---|---|
-| [Quake II (yquake2)](https://github.com/vbarros22/yquake2/tree/wiiu) | the GL3 renderer, the full game |
-| [Taisei](https://github.com/vbarros22/taisei/tree/wiiu) | the GL 3.3 renderer, heavy post-processing |
-| [LearnOpenGL](https://github.com/vbarros22/LearnOpenGL/tree/wiiu) | 25 examples from the tutorial site, used as a test suite ([results](docs/compatibility.md)) |
+| [Quake II (yquake2)](https://github.com/vbarros22/yquake2-wiiu/tree/wiiu) | the GL3 renderer, the full game and both mission packs |
+| [Taisei](https://github.com/vbarros22/taisei-wiiu/tree/wiiu) | the GL 3.3 renderer, heavy post-processing |
+| [LearnOpenGL](https://github.com/vbarros22/LearnOpenGL-wiiu/tree/wiiu) | 25 examples from the tutorial site, used as a test suite ([results](docs/compatibility.md)) |
 
 ## Quick start
 

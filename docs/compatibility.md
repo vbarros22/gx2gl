@@ -6,7 +6,7 @@ a failing example points at a feature.
 
 ## LearnOpenGL
 
-The [Wii U port](https://github.com/vbarros22/LearnOpenGL/tree/wiiu) runs the
+The [Wii U port](https://github.com/vbarros22/LearnOpenGL-wiiu/tree/wiiu) runs the
 examples unmodified (a GLFW shim replaces the window and input). All of them
 render at 1080p. Tested on a retail Wii U with Aroma, December 2026.
 
@@ -45,8 +45,8 @@ feature.
 
 | Game | Renderer | Result |
 |---|---|---|
-| [Quake II (yquake2)](https://github.com/vbarros22/yquake2/tree/wiiu) | GL3 | ✅ full speed. The expansions aren't packaged yet. |
-| [Taisei](https://github.com/vbarros22/taisei/tree/wiiu) | GL 3.3 | ✅ full speed. Start-up loading is slow. |
+| [Quake II (yquake2)](https://github.com/vbarros22/yquake2-wiiu/tree/wiiu) | GL3 | ✅ full speed, with The Reckoning and Ground Zero. |
+| [Taisei](https://github.com/vbarros22/taisei-wiiu/tree/wiiu) | GL 3.3 | ✅ full speed, with BC-compressed textures and the shader cache. |
 
 ## Test apps (`examples/`)
 
