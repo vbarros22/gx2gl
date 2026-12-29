@@ -4844,23 +4844,6 @@ void gl_bind_shaders(void) {
   GLProgram *prog = &g_programs[prog_id];
   if (!prog->group || !prog->linked) return;
   GX2ShaderMode shader_mode = choose_shader_mode(prog);
-  {
-    static int ProbeCount = 0;
-    if (ProbeCount++ < 12 && prog->group->pixelShader && prog->group->vertexShader) {
-      const GX2PixelShader *ps = prog->group->pixelShader;
-      const GX2VertexShader *vs = prog->group->vertexShader;
-      FILE *Probe = fopen("/vol/external01/gx2gl/float_shader_metadata.txt", "a");
-      if (Probe) {
-        fprintf(Probe, "program=%u mode=%u vmode=%u pmode=%u psize=%u pexports=%x pmask=%x pctrl=%x pin=%x pncnt=%u samplers=%u uniform=%u firstps=%x\n", prog_id,
-                (unsigned)shader_mode, (unsigned)vs->mode, (unsigned)ps->mode,
-                ps->size, ps->regs.sq_pgm_exports_ps, ps->regs.cb_shader_mask,
-                ps->regs.cb_shader_control, ps->regs.spi_ps_in_control_0,
-                ps->regs.num_spi_ps_input_cntl, ps->samplerVarCount, ps->uniformVarCount,
-                ps->regs.spi_ps_input_cntls[0]);
-        fclose(Probe);
-      }
-    }
-  }
   update_private_fragment_uniform(prog);
   if (!g_shader_mode_valid || g_shader_mode != shader_mode) {
     GX2SetShaderMode(shader_mode);
