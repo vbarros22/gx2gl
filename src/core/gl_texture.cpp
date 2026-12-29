@@ -1912,7 +1912,14 @@ static bool rebuild_texture_storage_impl(GLTexture *tex, GLsizei width,
     }
     log_texture_step("rebuild_texture_storage: mip allocation ok ptr=%p",
                      new_texture.surface.mipmaps);
-    /* Mip levels are filled by uploads or glGenerateMipmap. */
+    /* Zeroed: a level the app never fills (a compressed texture that
+     * glGenerateMipmap can't build, a level dropped by the loader) must
+     * read as black, not as whatever was in memory. Sampled minified,
+     * those levels showed up as blocks of random colour. */
+    memset(new_texture.surface.mipmaps, 0, new_texture.surface.mipmapSize);
+    DCFlushRange(new_texture.surface.mipmaps, new_texture.surface.mipmapSize);
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, new_texture.surface.mipmaps,
+                  new_texture.surface.mipmapSize);
   }
 
   old_texture = tex->gx2_texture;
