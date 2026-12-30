@@ -8,6 +8,10 @@
  * next ones don't. Entries are named after a hash of the source and the
  * compiler's version, so a changed shader or a new gx2gl compiles again by
  * itself. Delete the folder to start over.
+ *
+ * Under Aroma, OSGetTitleID() is the same for every homebrew app, so all of
+ * them would share that folder: apps should pass a folder of their own to
+ * GX2GL_SetShaderCacheDirectory().
  */
 
 #include <stdint.h>

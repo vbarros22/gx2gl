@@ -119,10 +119,13 @@ Where each feature was checked: [docs/compatibility.md](docs/compatibility.md).
 - **Shader compile hitches, the first time:** shaders compile on the console
   the first time they're used, a few tenths of a second each. gx2gl keeps
   them in `sd:/wiiu/gx2gl/shadercache/<title id>/` and reads them from there
-  afterwards (`<gx2gl/shader_cache.h>` moves or disables the cache).
+  afterwards. Under Aroma every homebrew app reports the same title ID, so
+  call `GX2GL_SetShaderCacheDirectory()` from `<gx2gl/shader_cache.h>` with a
+  folder of your own app (the cache can also be turned off there).
 - Performance is what a 2012 GPU at 1080p gives: the LearnOpenGL deferred
-  shading example (32 lights per pixel) runs at about 7 fps, Quake II and
-  Taisei run at full speed.
+  shading example (32 lights per pixel) runs at about 7 fps. Quake II runs at
+  full speed; Taisei's 3D stage backgrounds are pixel-bound and drop it to
+  20-30 frames a second in busy scenes.
 
 ## Debugging
 
