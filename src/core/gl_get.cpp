@@ -236,6 +236,7 @@ static const char *const g_extensions[] = {
     "GL_ARB_instanced_arrays",
     "GL_EXT_texture_compression_s3tc",
     "GL_EXT_texture_sRGB",
+    "GL_EXT_texture_filter_anisotropic",
     "GL_ARB_texture_storage",
 };
 
@@ -429,6 +430,8 @@ static bool get_context_value(GLenum pname, GetValue *value) {
     return set_int1(value, 4);
   case GL_MAX_TEXTURE_LOD_BIAS:
     return set_float1(value, GX2GL_MAX_TEXTURE_LOD_BIAS);
+  case GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT:
+    return set_float1(value, 16.0f);
   case GL_ALIASED_LINE_WIDTH_RANGE:
     return set_float2(value, 1.0f, 1.0f);
   case GL_ALIASED_POINT_SIZE_RANGE:

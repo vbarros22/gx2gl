@@ -76,6 +76,7 @@ typedef struct {
   GLboolean fixed_sample_locations;
   GLint base_level, max_level;
   GLfloat min_lod, max_lod, lod_bias;
+  GLfloat max_anisotropy;
   GLfloat border_color[4];
   GLenum compare_mode;
   GLenum compare_func;
@@ -162,6 +163,7 @@ typedef struct {
   GLfloat min_lod;
   GLfloat max_lod;
   GLfloat lod_bias;
+  GLfloat max_anisotropy;
   GLfloat border_color[4];
   GLenum compare_mode;
   GLenum compare_func;
@@ -246,6 +248,7 @@ static void init_texture_object(GLTexture *tex, GLenum target, bool reserved) {
   tex->min_lod = -1000.0f;
   tex->max_lod = 1000.0f;
   tex->lod_bias = 0.0f;
+  tex->max_anisotropy = 1.0f;
   tex->border_color[0] = 0.0f;
   tex->border_color[1] = 0.0f;
   tex->border_color[2] = 0.0f;
@@ -280,6 +283,7 @@ static void init_sampler_defaults(GLSampler *sampler) {
   sampler->min_lod = -1000.0f;
   sampler->max_lod = 1000.0f;
   sampler->lod_bias = 0.0f;
+  sampler->max_anisotropy = 1.0f;
   sampler->border_color[0] = 0.0f;
   sampler->border_color[1] = 0.0f;
   sampler->border_color[2] = 0.0f;
@@ -1757,12 +1761,19 @@ static void init_sampler_state(GX2Sampler *sampler, GLenum min_filter,
                                GLenum mag_filter, GLenum wrap_s,
                                GLenum wrap_t, GLenum wrap_r, GLfloat min_lod,
                                GLfloat max_lod, GLfloat lod_bias,
+                               GLfloat max_anisotropy,
                                const GLfloat border_color[4],
                                GLenum compare_mode, GLenum compare_func) {
+  /* GL_EXT_texture_filter_anisotropic: GX2 has 2/4/8/16:1. */
+  GX2TexAnisoRatio aniso = GX2_TEX_ANISO_RATIO_NONE;
+  if (max_anisotropy >= 16.0f) aniso = GX2_TEX_ANISO_RATIO_16_TO_1;
+  else if (max_anisotropy >= 8.0f) aniso = GX2_TEX_ANISO_RATIO_8_TO_1;
+  else if (max_anisotropy >= 4.0f) aniso = GX2_TEX_ANISO_RATIO_4_TO_1;
+  else if (max_anisotropy >= 2.0f) aniso = GX2_TEX_ANISO_RATIO_2_TO_1;
+
   GX2InitSampler(sampler, map_wrap(wrap_s), map_xy_filter(mag_filter));
   GX2InitSamplerXYFilter(sampler, map_xy_filter(mag_filter),
-                         map_xy_filter(min_filter),
-                         GX2_TEX_ANISO_RATIO_NONE);
+                         map_xy_filter(min_filter), aniso);
   GX2InitSamplerZMFilter(sampler,
                          compare_mode == GL_COMPARE_REF_TO_TEXTURE
                              ? GX2_TEX_Z_FILTER_MODE_POINT
@@ -1789,7 +1800,8 @@ static void init_sampler_state(GX2Sampler *sampler, GLenum min_filter,
 static void init_texture_sampler(GLTexture *tex) {
   init_sampler_state(&tex->gx2_sampler, tex->min_filter, tex->mag_filter,
                      tex->wrap_s, tex->wrap_t, tex->wrap_r, tex->min_lod,
-                     tex->max_lod, tex->lod_bias, tex->border_color,
+                     tex->max_lod, tex->lod_bias, tex->max_anisotropy,
+                     tex->border_color,
                      tex->compare_mode, tex->compare_func);
 }
 
@@ -1797,7 +1809,8 @@ static void init_sampler_object(GLSampler *sampler) {
   init_sampler_state(&sampler->gx2_sampler, sampler->min_filter,
                      sampler->mag_filter, sampler->wrap_s, sampler->wrap_t,
                      sampler->wrap_r, sampler->min_lod, sampler->max_lod,
-                     sampler->lod_bias, sampler->border_color,
+                     sampler->lod_bias, sampler->max_anisotropy,
+                     sampler->border_color,
                      sampler->compare_mode, sampler->compare_func);
 }
 
@@ -1903,7 +1916,12 @@ static bool rebuild_texture_storage_impl(GLTexture *tex, GLsizei width,
     }
     log_texture_step("rebuild_texture_storage: image allocation ok ptr=%p",
                      new_texture.surface.image);
-    if (!g_storage_contents_undefined &&
+    /* glTexStorage leaves the contents undefined by the spec, but games
+       rely on them being zero as on PC drivers: a render target that is
+       blended into or read before it is ever cleared shows garbage
+       otherwise. Compressed textures are always uploaded right after,
+       so only those skip the clear. */
+    if ((!g_storage_contents_undefined || !info.compressed) &&
         !(g_storage_filled_by_caller && mip_levels == 1)) {
       memset(new_texture.surface.image, 0, new_texture.surface.imageSize);
     }
@@ -1989,7 +2007,7 @@ static bool rebuild_texture_storage_impl(GLTexture *tex, GLsizei width,
     clear_texture_level_state(tex);
   }
 
-  if (!g_storage_contents_undefined &&
+  if ((!g_storage_contents_undefined || !info.compressed) &&
       !(g_storage_filled_by_caller && mip_levels == 1)) {
     flush_texture_storage(&tex->gx2_texture);
   }
@@ -4329,7 +4347,16 @@ static bool upload_texture_level_impl(GLTexture *tex, GLint level, GLsizei width
 static bool upload_texture_level(GLTexture *tex, GLint level, GLsizei width, GLsizei height, GLsizei depth, const TextureFormatInfo *info, const GLvoid *pixels) {
   gl_stats_time_t start = GL_STATS_NOW();
   bool ok = upload_texture_level_impl(tex, level, width, height, depth, info, pixels);
-  g_gl_frame_stats.texture_copy_us += GL_STATS_US(GL_STATS_NOW() - start);
+  const uint32_t us = GL_STATS_US(GL_STATS_NOW() - start);
+  g_gl_frame_stats.texture_copy_us += us;
+  if (us > g_gl_frame_stats.slowest_upload_us) {
+    g_gl_frame_stats.slowest_upload_us = us;
+    g_gl_frame_stats.slowest_upload_width = (uint32_t)width;
+    g_gl_frame_stats.slowest_upload_height = (uint32_t)height;
+    g_gl_frame_stats.slowest_upload_internal = (uint32_t)info->internal_format;
+    g_gl_frame_stats.slowest_upload_src_format = (uint32_t)info->src_format;
+    g_gl_frame_stats.slowest_upload_src_type = (uint32_t)info->src_type;
+  }
   return ok;
 }
 
@@ -6522,6 +6549,14 @@ static bool apply_sampler_integer_parameter(GLenum pname, GLint param,
 
 static bool apply_texture_integer_parameter(GLTexture *tex, GLenum pname,
                                             GLint param, GLenum *error_out) {
+  if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT) {
+    if (param < 1) {
+      if (error_out) *error_out = GL_INVALID_VALUE;
+      return false;
+    }
+    tex->max_anisotropy = (GLfloat)param;
+    return true;
+  }
   if (tex && tex->target == GL_TEXTURE_RECTANGLE) {
     if (pname == GL_TEXTURE_MIN_FILTER && param != GL_NEAREST &&
         param != GL_LINEAR) {
@@ -6595,6 +6630,13 @@ static bool apply_texture_float_parameter(GLTexture *tex, GLenum pname,
   case GL_TEXTURE_LOD_BIAS:
     tex->lod_bias = param;
     return true;
+  case GL_TEXTURE_MAX_ANISOTROPY_EXT:
+    if (!(param >= 1.0f)) {
+      if (error_out) *error_out = GL_INVALID_VALUE;
+      return false;
+    }
+    tex->max_anisotropy = param;
+    return true;
   default:
     return apply_texture_integer_parameter(tex, pname, (GLint)param, error_out);
   }
@@ -6615,6 +6657,13 @@ static bool apply_sampler_float_parameter(GLSampler *sampler, GLenum pname,
     return true;
   case GL_TEXTURE_LOD_BIAS:
     sampler->lod_bias = param;
+    return true;
+  case GL_TEXTURE_MAX_ANISOTROPY_EXT:
+    if (!(param >= 1.0f)) {
+      if (error_out) *error_out = GL_INVALID_VALUE;
+      return false;
+    }
+    sampler->max_anisotropy = param;
     return true;
   default:
     return apply_sampler_integer_parameter(
@@ -6843,6 +6892,9 @@ void _gl_GetTexParameteriv(GLenum target, GLenum pname, GLint *params) {
   case GL_TEXTURE_LOD_BIAS:
     *params = (GLint)tex->lod_bias;
     break;
+  case GL_TEXTURE_MAX_ANISOTROPY_EXT:
+    *params = (GLint)tex->max_anisotropy;
+    break;
   case GL_TEXTURE_COMPARE_MODE:
     *params = (GLint)tex->compare_mode;
     break;
@@ -6924,6 +6976,9 @@ void _gl_GetTexParameterfv(GLenum target, GLenum pname, GLfloat *params) {
     break;
   case GL_TEXTURE_LOD_BIAS:
     *params = tex->lod_bias;
+    break;
+  case GL_TEXTURE_MAX_ANISOTROPY_EXT:
+    *params = tex->max_anisotropy;
     break;
   case GL_TEXTURE_COMPARE_MODE:
     *params = (GLfloat)tex->compare_mode;
@@ -7087,6 +7142,9 @@ void _gl_GetSamplerParameteriv(GLuint sampler, GLenum pname, GLint *params) {
   case GL_TEXTURE_LOD_BIAS:
     *params = (GLint)g_samplers[sampler].lod_bias;
     break;
+  case GL_TEXTURE_MAX_ANISOTROPY_EXT:
+    *params = (GLint)g_samplers[sampler].max_anisotropy;
+    break;
   case GL_TEXTURE_COMPARE_MODE:
     *params = (GLint)g_samplers[sampler].compare_mode;
     break;
@@ -7139,6 +7197,9 @@ void _gl_GetSamplerParameterfv(GLuint sampler, GLenum pname, GLfloat *params) {
     break;
   case GL_TEXTURE_LOD_BIAS:
     *params = g_samplers[sampler].lod_bias;
+    break;
+  case GL_TEXTURE_MAX_ANISOTROPY_EXT:
+    *params = g_samplers[sampler].max_anisotropy;
     break;
   case GL_TEXTURE_COMPARE_MODE:
     *params = (GLfloat)g_samplers[sampler].compare_mode;

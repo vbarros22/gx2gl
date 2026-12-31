@@ -94,6 +94,9 @@ target_include_directories(gl33_gx2_core
         "${GX2GL_GENERATED_DIR}"
 )
 target_link_libraries(gl33_gx2_core PUBLIC wut)
+# Every GX2 wait/flush inside gx2gl goes through the foreground guards.
+target_compile_options(gl33_gx2_core PRIVATE
+    "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/src/core/gx2_guard.h")
 
 set(GX2GL_CAFEGLSL_ROOT "" CACHE PATH
     "Path to a CafeGLSL 0.3 checkout with build-cafe/cafecompiler/libcafeglsl.a")

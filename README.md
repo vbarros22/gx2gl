@@ -101,7 +101,8 @@ Tested on a console, by the ports above and the test apps in `examples/`:
 - Vertex arrays, VAOs, instancing (`glDrawArraysInstanced`, divisors),
   streaming buffers (`glBufferData` / `glBufferSubData` every draw).
 - 2D, cube map, 2D array and 3D textures, mipmaps, sRGB textures, float
-  textures (16- and 32-bit), 1- and 2-channel formats.
+  textures (16- and 32-bit), 1- and 2-channel formats, S3TC/DXT compressed
+  textures (also sRGB), anisotropic filtering up to 16x.
 - Framebuffer objects: several color attachments (G-buffers with 3 or more
   targets), float targets, depth and depth-stencil, renderbuffers, MSAA with
   `glBlitFramebuffer` resolves, depth blits to the screen.
@@ -122,10 +123,23 @@ Where each feature was checked: [docs/compatibility.md](docs/compatibility.md).
   afterwards. Under Aroma every homebrew app reports the same title ID, so
   call `GX2GL_SetShaderCacheDirectory()` from `<gx2gl/shader_cache.h>` with a
   folder of your own app (the cache can also be turned off there).
+- **`textureGather()` with a component argument** returns wrong results on
+  the console (found by N3koSempai while porting upscalers). Neither port
+  uses it; avoid it or gather with four `texelFetch` calls.
 - Performance is what a 2012 GPU at 1080p gives: the LearnOpenGL deferred
   shading example (32 lights per pixel) runs at about 7 fps. Quake II runs at
   full speed; Taisei's 3D stage backgrounds are pixel-bound and drop it to
   20-30 frames a second in busy scenes.
+
+## Closing from the HOME Menu
+
+Once the system takes the foreground away (HOME Menu -> Close), the GX2 calls
+that wait for or flush the GPU can block forever. gx2gl skips them while it
+doesn't have the foreground, so GL calls an app makes while closing (a last
+frame, its cleanup) can't hang the console. This needs the ProcUI callbacks
+that `GX2GL_SDL_*` registers; apps with their own loop should register the
+same. Test HOME -> Close with a level running, not only quitting from the
+game's menu.
 
 ## Debugging
 

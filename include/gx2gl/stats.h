@@ -45,6 +45,12 @@ typedef struct GX2GL_FrameStats
         int line;
         uint32_t width, height, format;
     } wait_log[32];
+    /* The single slowest texel upload of the frame (glTex(Sub)Image*):
+     * its time, size and GL formats (internal format, then the source
+     * format and type the app passed). */
+    uint32_t slowest_upload_us;
+    uint32_t slowest_upload_width, slowest_upload_height;
+    uint32_t slowest_upload_internal, slowest_upload_src_format, slowest_upload_src_type;
 } GX2GL_FrameStats;
 
 /* The counts of the last frame GX2GL_Present() finished. */

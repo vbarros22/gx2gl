@@ -54,23 +54,23 @@ static GX2GLSdlState g_gx2gl_sdl;
  * Kept outside GX2GLSdlState so a library unload/reload cannot reset it while
  * ProcUI still has the callbacks registered.
  */
-static volatile int g_gx2gl_has_foreground = 1;
+volatile int gx2gl_g_has_foreground = 1;
 
 static uint32_t gx2gl_procui_acquired(void *)
 {
-    g_gx2gl_has_foreground = 1;
+    gx2gl_g_has_foreground = 1;
     return 0;
 }
 
 static uint32_t gx2gl_procui_released(void *)
 {
-    g_gx2gl_has_foreground = 0;
+    gx2gl_g_has_foreground = 0;
     return 0;
 }
 
 static int gx2gl_has_foreground(void)
 {
-    return g_gx2gl_has_foreground != 0;
+    return gx2gl_g_has_foreground != 0;
 }
 
 static void gx2gl_register_procui_callbacks(void)
