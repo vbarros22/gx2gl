@@ -1591,20 +1591,29 @@ static bool get_texture_format_info_impl(GLint internalformat, GLenum format,
   }
   case GL_COMPRESSED_RGB_S3TC_DXT1_EXT:
   case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT:
-    info->gx2_format = GX2_SURFACE_FORMAT_UNORM_BC1;
+  case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT:
+  case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: {
+    const bool Opaque = internalformat == GL_COMPRESSED_RGB_S3TC_DXT1_EXT ||
+                        internalformat == GL_COMPRESSED_SRGB_S3TC_DXT1_EXT;
+    const bool Srgb = internalformat == GL_COMPRESSED_SRGB_S3TC_DXT1_EXT ||
+                      internalformat == GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT;
+    info->gx2_format = Srgb ? GX2_SURFACE_FORMAT_SRGB_BC1
+                            : GX2_SURFACE_FORMAT_UNORM_BC1;
     info->surface_use = GX2_SURFACE_USE_TEXTURE;
     info->comp_map = GX2_COMP_MAP(
         GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B,
-        internalformat == GL_COMPRESSED_RGB_S3TC_DXT1_EXT ? GX2_SQ_SEL_1
-                                                          : GX2_SQ_SEL_A);
-    info->src_components =
-        internalformat == GL_COMPRESSED_RGB_S3TC_DXT1_EXT ? 3 : 4;
+        Opaque ? GX2_SQ_SEL_1 : GX2_SQ_SEL_A);
+    info->src_components = Opaque ? 3 : 4;
     info->dst_components = info->src_components;
     info->block_bytes = 8;
     info->compressed = true;
     return !validate_upload;
+  }
   case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT:
-    info->gx2_format = GX2_SURFACE_FORMAT_UNORM_BC2;
+  case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
+    info->gx2_format = internalformat == GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT
+                           ? GX2_SURFACE_FORMAT_SRGB_BC2
+                           : GX2_SURFACE_FORMAT_UNORM_BC2;
     info->surface_use = GX2_SURFACE_USE_TEXTURE;
     info->comp_map = GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G,
                                   GX2_SQ_SEL_B, GX2_SQ_SEL_A);
@@ -1614,7 +1623,10 @@ static bool get_texture_format_info_impl(GLint internalformat, GLenum format,
     info->compressed = true;
     return !validate_upload;
   case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
-    info->gx2_format = GX2_SURFACE_FORMAT_UNORM_BC3;
+  case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT:
+    info->gx2_format = internalformat == GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT
+                           ? GX2_SURFACE_FORMAT_SRGB_BC3
+                           : GX2_SURFACE_FORMAT_UNORM_BC3;
     info->surface_use = GX2_SURFACE_USE_TEXTURE;
     info->comp_map = GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G,
                                   GX2_SQ_SEL_B, GX2_SQ_SEL_A);
@@ -4987,11 +4999,13 @@ static void texture_component_sizes(GLint internalformat, GLint *red,
     *red = *green = *blue = 9;
     break;
   case GL_COMPRESSED_RGB_S3TC_DXT1_EXT:
+  case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT:
     *red = 5;
     *green = 6;
     *blue = 5;
     break;
   case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT:
+  case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT:
     *red = 5;
     *green = 6;
     *blue = 5;
@@ -4999,6 +5013,8 @@ static void texture_component_sizes(GLint internalformat, GLint *red,
     break;
   case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT:
   case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
+  case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
+  case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT:
     *red = 5;
     *green = 6;
     *blue = 5;

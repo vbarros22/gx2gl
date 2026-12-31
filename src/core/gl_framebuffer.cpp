@@ -4156,7 +4156,11 @@ GLenum _gl_CheckFramebufferStatus(GLenum target) {
             info.internal_format == GL_COMPRESSED_RGB_S3TC_DXT1_EXT ||
             info.internal_format == GL_COMPRESSED_RGBA_S3TC_DXT1_EXT ||
             info.internal_format == GL_COMPRESSED_RGBA_S3TC_DXT3_EXT ||
-            info.internal_format == GL_COMPRESSED_RGBA_S3TC_DXT5_EXT) {
+            info.internal_format == GL_COMPRESSED_RGBA_S3TC_DXT5_EXT ||
+            info.internal_format == GL_COMPRESSED_SRGB_S3TC_DXT1_EXT ||
+            info.internal_format == GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT ||
+            info.internal_format == GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT ||
+            info.internal_format == GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT) {
             return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
         }
         if (!expected_samples_set) {
