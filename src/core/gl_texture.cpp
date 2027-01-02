@@ -24,6 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdio.h>
+#include <malloc.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -2709,6 +2711,114 @@ static void WriteFloatTextureOutput(uint8_t *Destination, float Value,
   }
 }
 
+/* ---- fast texel copies ----
+ * A plain memcpy into texture memory ran at ~95 MB/s on the Wii U (a
+ * 1024x1024 RGBA texture took 44 ms). Two things help on Espresso:
+ * dcbz zeroes each 32-byte cache line of the destination before it is
+ * written, so the CPU does not first read memory it is about to
+ * overwrite; and lfd/stfd move 8 bytes per instruction. The first upload
+ * checks the result against memcpy and prints both speeds; a mismatch
+ * turns the fast copy off. */
+#if defined(__powerpc__) || defined(__PPC__)
+#define GX2GL_HAVE_FAST_COPY 1
+#endif
+
+static int g_fast_copy_state; /* 0 untested, 1 on, -1 off */
+
+#ifdef GX2GL_HAVE_FAST_COPY
+static void fast_copy_lines(uint8_t *dst, const uint8_t *src, size_t lines) {
+  if (((uintptr_t)src & 7u) == 0) {
+    for (size_t i = 0; i < lines; ++i, dst += 32, src += 32) {
+      __asm__ volatile(
+          "dcbt 0,%2\n\t"
+          "dcbz 0,%0\n\t"
+          "lfd 0,0(%1)\n\t"
+          "lfd 1,8(%1)\n\t"
+          "lfd 2,16(%1)\n\t"
+          "lfd 3,24(%1)\n\t"
+          "stfd 0,0(%0)\n\t"
+          "stfd 1,8(%0)\n\t"
+          "stfd 2,16(%0)\n\t"
+          "stfd 3,24(%0)\n\t"
+          :
+          : "b"(dst), "b"(src), "r"(src + 128)
+          : "fr0", "fr1", "fr2", "fr3", "memory");
+    }
+  } else {
+    for (size_t i = 0; i < lines; ++i, dst += 32, src += 32) {
+      __asm__ volatile("dcbz 0,%0" : : "r"(dst) : "memory");
+      memcpy(dst, src, 32);
+    }
+  }
+}
+#endif
+
+static void texel_copy_raw(uint8_t *dst, const uint8_t *src, size_t n,
+                           bool fast) {
+#ifdef GX2GL_HAVE_FAST_COPY
+  if (fast && n >= 128) {
+    size_t head = (32u - ((uintptr_t)dst & 31u)) & 31u;
+    memcpy(dst, src, head);
+    dst += head; src += head; n -= head;
+    size_t lines = n / 32u;
+    fast_copy_lines(dst, src, lines);
+    dst += lines * 32u; src += lines * 32u; n -= lines * 32u;
+    memcpy(dst, src, n);
+    return;
+  }
+#else
+  (void)fast;
+#endif
+  memcpy(dst, src, n);
+}
+
+static void fast_copy_self_test(void) {
+  g_fast_copy_state = -1;
+#ifdef GX2GL_HAVE_FAST_COPY
+  const size_t size = 1024u * 1024u;
+  uint8_t *a = (uint8_t *)memalign(64, size + 64);
+  uint8_t *b = (uint8_t *)memalign(64, size + 64);
+  uint8_t *c = (uint8_t *)memalign(64, size + 64);
+  if (!a || !b || !c) {
+    free(a); free(b); free(c);
+    return;
+  }
+  for (size_t i = 0; i < size + 64; ++i) a[i] = (uint8_t)(i * 131u + (i >> 9));
+  bool ok = true;
+  /* Odd offsets and sizes catch head/tail mistakes. */
+  static const uint32_t kOffsets[][3] = {{0, 0, 1048576}, {5, 3, 1000003},
+                                         {32, 1, 4096}, {17, 17, 129}};
+  for (const auto &t : kOffsets) {
+    memset(b, 0xAB, size + 64);
+    memset(c, 0xAB, size + 64);
+    memcpy(b + t[0], a + t[1], t[2]);
+    texel_copy_raw(c + t[0], a + t[1], t[2], true);
+    if (memcmp(b, c, size + 64) != 0) ok = false;
+  }
+  gl_stats_time_t t0 = GL_STATS_NOW();
+  for (int i = 0; i < 4; ++i) memcpy(b, a, size);
+  gl_stats_time_t t1 = GL_STATS_NOW();
+  for (int i = 0; i < 4; ++i) texel_copy_raw(c, a, size, true);
+  gl_stats_time_t t2 = GL_STATS_NOW();
+  DCFlushRange(c, size);
+  gl_stats_time_t t3 = GL_STATS_NOW();
+  const uint32_t us_memcpy = GL_STATS_US(t1 - t0) + 1u;
+  const uint32_t us_fast = GL_STATS_US(t2 - t1) + 1u;
+  printf("gx2gl: texture copy: memcpy %u MB/s, fast %u MB/s, flush %u us/MB%s\n",
+         (unsigned)(4u * 1000000u / us_memcpy),
+         (unsigned)(4u * 1000000u / us_fast),
+         (unsigned)GL_STATS_US(t3 - t2), ok ? "" : " (MISMATCH: fast copy off)");
+  free(a); free(b); free(c);
+  g_fast_copy_state = ok ? 1 : -1;
+#endif
+}
+
+/* Copies texel bytes that need no conversion. */
+static void texel_copy(uint8_t *dst, const uint8_t *src, size_t n) {
+  if (g_fast_copy_state == 0) fast_copy_self_test();
+  texel_copy_raw(dst, src, n, g_fast_copy_state > 0);
+}
+
 static void copy_texture_row_unswapped(uint8_t *dst, const uint8_t *src,
                              uint32_t texel_count,
                              const TextureFormatInfo *info) {
@@ -3021,6 +3131,18 @@ static void copy_texture_row_unswapped(uint8_t *dst, const uint8_t *src,
     }
     return;
   }
+  /* R8 from GL_RED and RG8 from GL_RG bytes (font atlases, masks) are
+   * plain copies; the float loops below cost ~40 ns per texel. */
+  if (info->src_type == GL_UNSIGNED_BYTE && info->src_bytes_per_component == 1 &&
+      ((info->src_format == GL_RED && info->dst_bytes_per_texel == 1 &&
+        info->src_bytes_per_texel == 1 &&
+        (info->internal_format == GL_R8 || info->internal_format == GL_RED)) ||
+       (info->src_format == GL_RG && info->dst_bytes_per_texel == 2 &&
+        info->src_bytes_per_texel == 2 &&
+        (info->internal_format == GL_RG8 || info->internal_format == GL_RG)))) {
+    texel_copy(dst, src, texel_count * info->dst_bytes_per_texel);
+    return;
+  }
   if ((info->internal_format == GL_R8 || info->internal_format == GL_RG8 ||
        info->internal_format == GL_RG ||
        info->internal_format == GL_COMPRESSED_RG) &&
@@ -3162,7 +3284,7 @@ static void copy_texture_row_unswapped(uint8_t *dst, const uint8_t *src,
     if (info->dst_bytes_per_texel == 4 && info->src_type == GL_UNSIGNED_BYTE &&
         info->src_bytes_per_component == 1) {
       if (info->src_format == GL_RGBA && info->src_bytes_per_texel == 4) {
-        memcpy(dst, src, texel_count * 4u);
+        texel_copy(dst, src, texel_count * 4u);
         return;
       }
       if (info->src_format == GL_BGRA && info->src_bytes_per_texel == 4) {
@@ -4360,7 +4482,7 @@ static bool upload_texture_level(GLTexture *tex, GLint level, GLsizei width, GLs
   return ok;
 }
 
-static bool upload_texture_sub_region(GLTexture *tex, GLint level,
+static bool upload_texture_sub_region_impl(GLTexture *tex, GLint level,
                                       GLint xoffset, GLint yoffset,
                                       GLint zoffset, GLsizei width,
                                       GLsizei height, GLsizei depth,
@@ -4422,9 +4544,48 @@ static bool upload_texture_sub_region(GLTexture *tex, GLint level,
     }
   }
 
-  DCFlushRange(dst, layout.image_size);
-  GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, dst, layout.image_size);
+  /* Flush only the rows written: a small update (a new font glyph) used
+   * to flush the whole texture. */
+  {
+    size_t first = (size_t)(uint32_t)zoffset * layout.slice_size +
+                   (size_t)(uint32_t)yoffset * dst_row_bytes;
+    size_t end = (size_t)(uint32_t)(zoffset + depth - 1) * layout.slice_size +
+                 (size_t)(uint32_t)(yoffset + height) * dst_row_bytes;
+    size_t total = (size_t)layout.image_size;
+    if (end > total) end = total;
+    if (first >= end) {
+      first = 0;
+      end = total;
+    }
+    DCFlushRange(dst + first, (uint32_t)(end - first));
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, dst + first,
+                  (uint32_t)(end - first));
+  }
   return true;
+}
+
+/* Timed for the frame statistics, like upload_texture_level(). */
+static bool upload_texture_sub_region(GLTexture *tex, GLint level,
+                                      GLint xoffset, GLint yoffset,
+                                      GLint zoffset, GLsizei width,
+                                      GLsizei height, GLsizei depth,
+                                      const TextureFormatInfo *info,
+                                      const GLvoid *pixels) {
+  gl_stats_time_t start = GL_STATS_NOW();
+  bool ok = upload_texture_sub_region_impl(tex, level, xoffset, yoffset,
+                                           zoffset, width, height, depth,
+                                           info, pixels);
+  const uint32_t us = GL_STATS_US(GL_STATS_NOW() - start);
+  g_gl_frame_stats.texture_copy_us += us;
+  if (us > g_gl_frame_stats.slowest_upload_us) {
+    g_gl_frame_stats.slowest_upload_us = us;
+    g_gl_frame_stats.slowest_upload_width = (uint32_t)width;
+    g_gl_frame_stats.slowest_upload_height = (uint32_t)height;
+    g_gl_frame_stats.slowest_upload_internal = (uint32_t)info->internal_format;
+    g_gl_frame_stats.slowest_upload_src_format = (uint32_t)info->src_format;
+    g_gl_frame_stats.slowest_upload_src_type = (uint32_t)info->src_type;
+  }
+  return ok;
 }
 
 extern "C" uint32_t g_gl_surface_op_count;
